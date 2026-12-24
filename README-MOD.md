@@ -1,6 +1,6 @@
 # Gemini 本地办公 1.0.0 — 增强改造版（GeminiOffice-Mod）
 
-> 快速导航：返回仓库首页文档 [README.md](./README.md) ｜ 开源协议：`MIT License`（见 [LICENSE](./LICENSE)） ｜ **交流反馈 QQ 群：`1072453049`**
+> 快速导航：返回仓库首页文档 [README.md](./README.md) ｜ 开源协议：`MIT License`（见 [LICENSE](./LICENSE)） ｜ [LINUX DO 社区](https://linux.do/)
 
 本目录基于原版 `Gemini本地办公-1.0.0-工具修正版-Win11-x64.zip` 解包并独立建仓改造，重点解决**“工具调用多了网页端容易报错 / 429”**以及**“复杂办公任务轮次过多、上下文膨胀”**两大痛点。
 

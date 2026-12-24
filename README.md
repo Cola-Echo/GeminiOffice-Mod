@@ -1,6 +1,6 @@
 # GeminiOffice-Mod
 
-**开源协议：MIT License** ｜ **适用平台：Windows 10 / 11 (x64)** ｜ **交流反馈 QQ 群：`1072453049`** ｜ **发布页：[GitHub Releases](https://github.com/Cola-Echo/GeminiOffice-Mod/releases)（提供完整离线版与轻量版单文件 `.exe` 安装器）**
+**开源协议：MIT License** ｜ **适用平台：Windows 10 / 11 (x64)** ｜ **社区友链：[LINUX DO](https://linux.do/)** ｜ **发布页：[GitHub Releases](https://github.com/Cola-Echo/GeminiOffice-Mod/releases)（提供完整离线版与轻量版单文件 `.exe` 安装器）**
 
 面向 Gemini 网页端的增强型本机协作引擎，集成本机 MCP 工具链、长会话抗报错与自适应节流、多智能体蜂群协作（`/swarm`）、双模子代理（`office.subagent`）、Python 代码模式编排 SDK，以及与网页端严格隔离的独立「SillyTavern 酒馆角色卡与世界书制卡工坊」（Card Studio）。
 
@@ -79,10 +79,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\apply-mod-to-local.ps1
 
 ---
 
-## 交流与反馈
+## 社区与友链
 
-- **QQ 交流反馈群：`1072453049`**（欢迎问题反馈、功能建议与制卡工作流交流）
-- **问题追踪与功能建议**：[GitHub Issues](https://github.com/Cola-Echo/GeminiOffice-Mod/issues)
+- 社区友链与技术交流：[LINUX DO (linux.do)](https://linux.do/) — 真诚、友善、团结、专业的技术社区
+- 问题追踪与功能建议：[GitHub Issues](https://github.com/Cola-Echo/GeminiOffice-Mod/issues)
 
 ---
 
