@@ -1,0 +1,125 @@
+﻿<#
+.SYNOPSIS
+Safely sync modified GeminiOffice-Mod source files into an existing %LOCALAPPDATA%\GeminiOffice installation.
+Creates a timestamped backup of overwritten files first and never touches user state/profiles.
+#>
+param(
+    [string]$TargetRoot = (Join-Path $env:LOCALAPPDATA 'GeminiOffice'),
+    [switch]$DryRun
+)
+$ErrorActionPreference = 'Stop'
+
+$SourceRoot = $PSScriptRoot
+if (!(Test-Path -LiteralPath $TargetRoot)) {
+    throw "未找到目标安装目录：$TargetRoot。请先运行原安装包完成基础注册，或通过 -TargetRoot 指定目标路径。"
+}
+
+$Files = @(
+    'guard-server.mjs',
+    'image-wire.mjs',
+    'install-project-host.ps1',
+    'policy.mjs',
+    'service-process.ps1',
+    'start.ps1',
+    'stop.ps1',
+    'tool-catalog.mjs',
+    'auto-insert/manifest.json',
+    'auto-insert/dom-selectors.json',
+    'auto-insert/business-bridge.js',
+    'auto-insert/business-site.html',
+    'auto-insert/drop-main.js',
+    'auto-insert/web-resilience.js',
+    'auto-insert/work-origin.js',
+    'auto-insert/workspace.js',
+    'auto-insert/context.js',
+    'auto-insert/context-memo.js',
+    'auto-insert/native-protocol.js',
+    'auto-insert/ide-widgets.js',
+    'auto-insert/image-relay.js',
+    'auto-insert/budget-planner.js',
+    'auto-insert/native-mcp-engine.js',
+    'auto-insert/conversation-view.js',
+    'auto-insert/conversation.css',
+    'auto-insert/relay-background.js',
+    'auto-insert/browser-tools.js',
+    'auto-insert/browser-data.js',
+    'auto-insert/subagent-settings.js',
+    'auto-insert/swarm-client.js',
+    'auto-insert/swarm-panel.js',
+    'auto-insert/workspace-panel.js',
+    'auto-insert/card-studio.html',
+    'auto-insert/card-studio.css',
+    'auto-insert/card-studio.js',
+    'cua-v2/card-studio-api.mjs',
+    'cua-v2/native-gateway.mjs',
+    'cua-v2/executor-client.mjs',
+    'cua-v2/executor-server.mjs',
+    'cua-v2/external-mcp.mjs',
+    'cua-v2/media-relay.mjs',
+    'cua-v2/code-diagnostics.mjs',
+    'cua-v2/work-browser.mjs',
+    'cua-v2/subagent-profiles.mjs',
+    'cua-v2/subagent-runner.mjs',
+    'cua-v2/subagent-manager.mjs',
+    'cua-v2/swarm-board.mjs',
+    'cua-v2/receipt-minifier.mjs',
+    'cua-v2/sdk-bridge-server.mjs',
+    'office/LocalMediaHost.cs',
+    'office/ProjectFolderHost.cs',
+    'office/server.mjs',
+    'office/read-worker.mjs',
+    'office/apply_patch.py',
+    'office/pty_sessions.py',
+    'office/sdk_bridge.py',
+    'office/py_repl.py',
+    'office/worker.py',
+    'office/project_space.py',
+    'office/code_checks.py',
+    'office/code_project.py',
+    'office/file_ops.py',
+    'office/reports.py',
+    'office/gemini_office.py'
+)
+
+$BuiltinSkillsDir = Join-Path $SourceRoot 'office/builtin_skills'
+if (Test-Path -LiteralPath $BuiltinSkillsDir) {
+    $BuiltinFiles = Get-ChildItem -LiteralPath $BuiltinSkillsDir -Recurse -File |
+        Where-Object { $_.FullName -notmatch '[\\/]__pycache__[\\/]' -and $_.Extension -notin @('.pyc', '.pyo') } |
+        ForEach-Object {
+            $_.FullName.Substring($SourceRoot.Length).TrimStart('\', '/') -replace '\\', '/'
+        }
+    $Files = @($Files + $BuiltinFiles)
+}
+
+$Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$BackupDir = Join-Path $TargetRoot ("backup-before-mod-$Stamp")
+
+Write-Output "Source: $SourceRoot"
+Write-Output "Target: $TargetRoot"
+if ($DryRun) { Write-Output "[DRY RUN] No files will be modified." }
+
+foreach ($rel in $Files) {
+    $src = Join-Path $SourceRoot $rel
+    $dst = Join-Path $TargetRoot $rel
+    if (!(Test-Path -LiteralPath $src)) { throw "源文件缺失：$src" }
+    if ($DryRun) {
+        Write-Output "  [SYNC] $rel"
+        continue
+    }
+    if (Test-Path -LiteralPath $dst) {
+        $bak = Join-Path $BackupDir $rel
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $bak) | Out-Null
+        Copy-Item -LiteralPath $dst -Destination $bak -Force
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
+    Copy-Item -LiteralPath $src -Destination $dst -Force
+    Write-Output "  [OK] $rel"
+}
+
+if (-not $DryRun) {
+    Write-Output ""
+    Write-Output "同步完成！原文件已备份至：$BackupDir"
+    Write-Output "请执行以下两步生效："
+    Write-Output "1. 重启本机 GeminiOffice 执行器（或运行 stop.ps1 后再运行 start.ps1）"
+    Write-Output "2. 在 Chrome/Edge 扩展页（chrome://extensions 或 edge://extensions）点击「刷新」重新加载 auto-insert 扩展"
+}

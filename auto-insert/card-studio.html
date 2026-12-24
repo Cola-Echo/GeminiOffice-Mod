@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>制卡 Agent · GeminiOffice</title>
+  <link rel="stylesheet" href="card-studio.css">
+</head>
+<body>
+  <div id="cs-app" class="cs-app">
+    <header id="cs-topbar" class="cs-topbar"></header>
+    <div id="cs-notice" class="cs-notice" role="status" aria-live="polite" hidden></div>
+    <div class="cs-workspace" id="cs-workspace" data-view="agent">
+      <aside id="cs-sidebar" class="cs-sidebar" aria-label="本地工程"></aside>
+      <main id="cs-agent" class="cs-agent" aria-label="制卡对话"></main>
+      <section id="cs-main" class="cs-main" aria-label="角色卡与提案">
+        <nav id="cs-tabs" class="cs-tabs" role="tablist" aria-label="角色卡工作区"></nav>
+        <section id="cs-panel" class="cs-panel" role="tabpanel"></section>
+      </section>
+    </div>
+  </div>
+  <div id="cs-modal-backdrop" class="cs-modal-backdrop" hidden></div>
+  <script src="card-studio.js"></script>
+</body>
+</html>

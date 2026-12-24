@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>网页办公联动</title>
+<style>
+:root{
+  color-scheme:light dark;
+  --bg:light-dark(#ffffff,#1e1f20);
+  --surface:light-dark(#f0f4f9,#282a2c);
+  --surface-high:light-dark(#e3e8ef,#333537);
+  --surface-low:light-dark(#f8fafd,#242628);
+  --ink:light-dark(#1f1f1f,#e3e3e3);
+  --muted:light-dark(#444746,#c4c7c5);
+  --edge:light-dark(#dde3ea,#3c4043);
+  --line:light-dark(#e8ecf1,#333537);
+  --accent:light-dark(#4285F4,#669DF6);
+  --accent-text:light-dark(#1A73E8,#8AB4F8);
+  --accent-soft:light-dark(#E8F0FE,#1E4482);
+  --accent-soft-hover:light-dark(#D8E6FD,#25529B);
+  --on-accent-soft:light-dark(#1967D2,#E8F0FE);
+  --accent-solid:light-dark(#4285F4,#4285F4);
+  --accent-solid-hover:light-dark(#3374E6,#5A95F5);
+  --on-accent-solid:#ffffff;
+  --danger:light-dark(#b3261e,#f2b8b5);
+  --danger-soft:light-dark(#fce8e6,#3c2222);
+  --warn:light-dark(#b06000,#fdd663);
+  --warn-soft:light-dark(#fef7e0,#382e18);
+  --font:"Google Sans Flex","Google Sans","Google Sans Text",Roboto,system-ui,-apple-system,sans-serif;
+}
+body{width:308px;margin:16px;font:13px/1.5 var(--font);color:var(--ink);background:var(--bg)}
+body.program-view{width:auto;max-width:740px;margin:28px auto;padding:0 20px}
+strong#panel-heading{display:block;font-size:14.5px;font-weight:600;letter-spacing:-.01em;margin-bottom:8px}
+p{overflow-wrap:anywhere;margin:6px 0}
+button{
+  padding:6px 13px;font:500 12.5px/1.4 var(--font);border-radius:8px;
+  border:1px solid var(--edge);background:var(--surface);color:var(--ink);cursor:pointer;
+  transition:background .14s ease,border-color .14s ease,color .14s ease;
+}
+button:hover:not(:disabled){background:var(--surface-high)}
+button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+button:disabled{opacity:.55;cursor:default}
+select{
+  width:100%;box-sizing:border-box;min-height:34px;padding:5px 10px;font:inherit;
+  border:1px solid var(--edge);border-radius:10px;background:var(--bg);color:var(--ink);margin-bottom:8px;
+}
+output{display:block;margin-top:8px;color:var(--muted);font-size:12px}
+fieldset{margin:12px 0 0;border:1px solid var(--line);border-radius:12px;background:var(--surface-low);padding:10px 12px 12px}
+legend{padding:0 6px;font-size:12px;font-weight:600;color:var(--muted)}
+.advanced-site-fold{margin-top:12px;border:1px solid var(--line);border-radius:12px;padding:8px 12px;background:var(--surface-low)}
+.advanced-site-fold>summary{cursor:pointer;font-size:12px;font-weight:500;color:var(--muted);user-select:none}
+.advanced-site-fold[open]>summary{margin-bottom:6px;color:var(--ink)}
+.advanced-site-fold fieldset{margin:8px 0 0;border:0;padding:6px 0 0;background:transparent;border-top:1px solid var(--line);border-radius:0}
+fieldset output{margin:3px 0 8px;font-weight:500;color:var(--ink)}
+.mode-desc{font-size:12px;color:var(--muted);margin:0 0 10px}
+.permission-help summary{list-style:none;display:grid;place-items:center;margin:4px 0 0 auto;width:30px;height:30px;border-radius:50%;font-weight:600;color:var(--muted);cursor:pointer}
+.permission-help summary:hover{background:var(--surface-high);color:var(--ink)}
+.permission-help dt{font-weight:600;color:var(--ink);margin-top:8px}.permission-help dd{margin:2px 0;color:var(--muted)}
+.site-actions{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.site-actions button[hidden]{display:none}
+#office-approvals{margin-top:16px;display:flex;flex-direction:column;gap:12px}
+body.program-view #office-approvals{margin-top:12px}
+.program-card{border:1px solid var(--edge);border-radius:16px;background:var(--surface-low);padding:14px 16px}
+.program-card>summary{cursor:pointer;font-weight:500;display:flex;align-items:center;gap:8px;flex-wrap:wrap;list-style:none}
+.program-card>summary::-webkit-details-marker{display:none}
+.program-summary-title{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
+.risk-badge{display:inline-flex;align-items:center;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:500;white-space:nowrap}
+.risk-finance{background:var(--danger-soft);color:var(--danger);border:1px solid color-mix(in srgb,var(--danger) 30%,transparent)}
+.risk-destructive{background:var(--warn-soft);color:var(--warn);border:1px solid color-mix(in srgb,var(--warn) 32%,transparent)}
+.risk-program{background:var(--accent-soft);color:var(--on-accent-soft);border:1px solid transparent}
+.program-reason{margin:10px 0 8px;font-size:14px;color:var(--ink);font-weight:500}
+.program-meta{display:grid;grid-template-columns:auto minmax(0,1fr);gap:5px 12px;margin:8px 0;padding:10px 12px;border-radius:12px;background:var(--surface);font-size:12.5px}
+.program-meta dt{color:var(--muted);font-weight:600;white-space:nowrap}
+.program-meta dd{margin:0;color:var(--ink);overflow-wrap:anywhere;font-family:ui-monospace,Consolas,monospace}
+.program-preview-label{margin:10px 0 4px;font-size:12px;font-weight:600;color:var(--muted)}
+.program-preview{margin:0 0 10px;padding:10px 12px;border-radius:12px;background:light-dark(#f0f4f9,#131314);border:1px solid var(--edge);color:var(--ink);font:12.5px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto}
+.program-raw{margin:8px 0 10px;font-size:12px;color:var(--muted)}
+.program-raw summary{cursor:pointer;user-select:none}
+.program-raw pre{margin:6px 0 0;padding:8px 10px;border-radius:10px;background:var(--surface);color:var(--ink);font:11.5px/1.45 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto}
+.program-checks{display:flex;flex-direction:column;gap:6px;margin:8px 0 12px;font-size:13px}
+.program-checks label{display:flex;align-items:flex-start;gap:8px;cursor:pointer}
+.program-checks input{margin-top:3px;flex:0 0 auto;accent-color:var(--accent)}
+.program-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.program-approve-btn{background:var(--accent-solid);border-color:transparent;color:var(--on-accent-solid);font-weight:500;padding:7px 18px}
+.program-approve-btn:hover:not(:disabled){background:var(--accent-solid-hover)}
+.program-status{font-size:12.5px;color:var(--accent-text)}
+.program-empty{padding:14px;border:1px solid var(--line);border-radius:14px;background:var(--surface);color:var(--muted)}
+.grant-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:12px;background:var(--bg);font-size:12.5px}
+.grant-row span{overflow-wrap:anywhere}
+</style>
+<strong id="panel-heading">网页办公联动</strong>
+<div id="site-controls">
+<p id="site"></p>
+<div class="site-actions">
+<button disabled>读取当前站点…</button>
+<output role="status"></output>
+<button id="work-tab" hidden>为 Gemini 打开后台工作页</button>
+<button id="attach-work-tab" hidden>将当前标签页用作工作页</button>
+<button id="enable-work-data" hidden>为本站启用报表接口和导出记录</button>
+</div>
+<section id="pending-draft" hidden><p>本页有一笔草稿等待回执。可以先用原单号重读。已人工核实草稿后，可继续处理其他单据。</p><button id="release">已人工核实，允许下一笔</button></section>
+</div>
+<div id="office-approvals"></div>
+<fieldset id="desktop-fieldset"><legend>电脑权限</legend><output id="desktop-state" role="status"></output>
+<select id="office-mode" aria-label="电脑权限">
+<option value="autonomous">全自动</option>
+<option value="full">桌面全权</option>
+<option value="background">后台办公</option>
+<option value="readonly">只读核验</option>
+</select>
+<button id="desktop-action">立即收回前台</button> <button id="desktop-resume" hidden>恢复桌面操作</button>
+<details class="permission-help"><summary aria-label="权限说明" title="权限说明">?</summary><dl id="desktop-mode-desc" class="mode-desc"></dl></details></fieldset>
+<details class="advanced-site-fold"><summary>高级站点与导出选项</summary>
+<fieldset id="sites-fieldset"><legend>工作网站</legend><button id="all-sites">启用普通工作网站</button></fieldset>
+<fieldset id="exports-fieldset"><legend>工作页导出</legend><button id="track-exports">跟踪工作页导出</button></fieldset>
+</details>
+<script src="work-origin.js"></script><script src="business-site.js"></script></html>

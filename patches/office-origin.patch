@@ -1,0 +1,20 @@
+--- a/node_modules/@srbhptl39/mcp-superassistant-proxy/dist/gateways/configToStreamableHttp.js
++++ b/node_modules/@srbhptl39/mcp-superassistant-proxy/dist/gateways/configToStreamableHttp.js
+@@ -51,6 +51,17 @@
+         }
+     }
+     const app = express();
++    // Local CLI callers have no browser Origin. Edge sends the installed adapter's origin.
++    const officeOrigins = new Set(['chrome-extension://kngiafgkdnlkgmefdafaibkibegkcaef']);
++    app.use((req, res, next) => {
++        const origin = req.get('origin');
++        const host = req.get('host') || '';
++        if (!/^(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?$/i.test(host) ||
++            (origin && !officeOrigins.has(origin)) ||
++            (!origin && req.get('sec-fetch-site') === 'cross-site')) {
++            res.sendStatus(403); return;
++        } next();
++    });
+     app.use(express.json());
+     if (corsOrigin) {
+         app.use(cors({

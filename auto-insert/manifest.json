@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini 本地办公 1.0.0",
+  "version": "1.0.0",
+  "permissions": ["storage", "nativeMessaging", "activeTab", "scripting", "alarms", "downloads"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "action": {"default_title":"启用或停用本站办公联动","default_popup":"business-site.html"},
+  "background": {"service_worker": "relay-background.js"},
+  "web_accessible_resources": [{"resources":["conversation.css","dom-selectors.json"],"matches":["https://gemini.google.com/*"]}],
+  "description": "在 Gemini 中接入本地 MCP、回传截图，折叠对话过程，按提问导航，使用本机项目、双模子代理与可复用技能。",
+  "content_scripts": [{
+    "matches": ["https://gemini.google.com/*"],
+    "js": ["drop-main.js"],
+    "world": "MAIN",
+    "run_at": "document_start"
+  }, {
+    "matches": ["https://gemini.google.com/*"],
+    "css": ["conversation.css"],
+    "js": ["workspace.js", "web-resilience.js", "native-protocol.js", "read-cache.js", "telemetry.js", "swarm-client.js", "ide-widgets.js", "budget-planner.js", "native-mcp-engine.js", "quick-office.js", "context-memo.js", "context.js", "image-relay.js", "local-schema.js", "conversation-view.js", "inline-media.js", "chat-history.js", "composer-appearance.js", "swarm-panel.js", "subagent-settings.js", "workspace-panel.js"],
+    "run_at": "document_start"
+  }]
+}

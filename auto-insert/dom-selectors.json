@@ -1,0 +1,19 @@
+{
+  "version": "1.0.1-mod",
+  "critical": ["editor", "composer", "chatWindowOrMain"],
+  "interactive": ["sendButton", "stopButton", "retryButton", "modeMenuButton"],
+  "transcript": ["conversationRow", "userQuery", "modelResponse", "responseMarkdown"],
+  "selectors": {
+    "editor": ".ql-editor[contenteditable=\"true\"],rich-textarea [role=\"textbox\"][contenteditable=\"true\"],:is(input-area-v2,input-area-v3,.input-area,[data-node-type=\"input-area\"]) [contenteditable=\"true\"]",
+    "composer": "input-area-v2,input-area-v3,.input-area,[data-node-type=\"input-area\"]",
+    "chatWindowOrMain": "chat-window,main",
+    "sendButton": "button:is([aria-label=\"发送\"],[aria-label=\"发送消息\"],[aria-label*=\"发送提示\"],[aria-label*=\"发送提问\"],[aria-label=\"提交\"],[aria-label=\"Send\" i],[aria-label=\"Send message\" i],[aria-label*=\"Send prompt\" i],[data-test-id=\"send-button\"],[mattooltip=\"发送\"],[mattooltip*=\"发送消息\"],[mattooltip*=\"发送提示\"],[mattooltip=\"Send\" i],[mattooltip*=\"Send message\" i],[mattooltip*=\"Send prompt\" i],.send-button,:has(mat-icon[fonticon=\"send\"]),:has([data-mat-icon-name=\"send\"])):not(.stop):not([aria-label*=\"Stop\" i]):not([aria-label*=\"停止\"]):not([aria-label*=\"反馈\"]):not([aria-label*=\"feedback\" i]):not([data-go-ui]):not([data-go-ui] *)",
+    "stopButton": "button:is([aria-label*=\"Stop\" i],[aria-label*=\"停止\"],[data-test-id=\"stop-button\"],.send-button.stop,:has(mat-icon[fonticon=\"stop\"])):not([data-go-ui]):not([data-go-ui] *)",
+    "retryButton": "button[aria-label*=\"Retry\" i],button[aria-label*=\"Regenerate\" i],button[aria-label*=\"Try again\" i],button[aria-label*=\"重试\"],button[aria-label*=\"重新生成\"]",
+    "modeMenuButton": "button[data-test-id=\"bard-mode-menu-button\"],[data-test-id=\"bard-mode-menu-button\"] button,[data-test-id=\"bard-mode-menu-button\"]",
+    "conversationRow": ".conversation-container",
+    "userQuery": "user-query",
+    "modelResponse": "model-response",
+    "responseMarkdown": "message-content .markdown"
+  }
+}

@@ -1,0 +1,29 @@
+--- a/node_modules/@srbhptl39/mcp-superassistant-proxy/dist/gateways/configToStreamableHttp.js
++++ b/node_modules/@srbhptl39/mcp-superassistant-proxy/dist/gateways/configToStreamableHttp.js
+@@ -254,13 +254,13 @@
+             }
+             else {
+                 // Invalid request
+-                res.status(400).json({
++                res.status(sessionId ? 404 : 400).json({
+                     jsonrpc: '2.0',
+                     error: {
+                         code: -32000,
+-                        message: 'Bad Request: No valid session ID provided',
++                        message: sessionId ? 'Session not found' : 'Bad Request: No valid session ID provided',
+                     },
+-                    id: null,
++                    id: req.body?.id ?? null,
+                 });
+                 return;
+             }
+@@ -285,7 +285,8 @@
+                 headers,
+             });
+             if (!sessionId || !transports[sessionId]) {
+-                res.status(400).send('Invalid or missing session ID');
++                res.status(sessionId ? 404 : 400).json({ jsonrpc: '2.0', id: null, error: {
++                    code: -32000, message: sessionId ? 'Session not found' : 'Missing session ID' } });
+                 return;
+             }
+             sessionCounter?.inc(sessionId, `${req.method} request for existing session`);

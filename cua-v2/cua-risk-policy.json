@@ -1,0 +1,134 @@
+{
+  "version": "2.0.0",
+  "secret_field_selector": "input[type=password],input[autocomplete*=password i],input[autocomplete=one-time-code i],input[autocomplete^=\"cc-\" i],[autocomplete~=\"given-name\" i],[autocomplete~=\"additional-name\" i],[autocomplete~=\"family-name\" i],[autocomplete~=\"bday\" i],[autocomplete~=\"street-address\" i],[autocomplete~=\"address-line1\" i],[autocomplete~=\"address-line2\" i],[autocomplete~=\"postal-code\" i]",
+  "secret_field_name": {
+    "source": "密码|验证码|动态口令|credit.card.number|card.?number|cvv|cvc|password|passwd|passphrase|one.time.code|\\botp\\b|身份证(?:号|号码)?|护照(?:号|号码)?|社会保障号|social[ _-]?security(?:[ _-]?(?:number|no))?|passport[ _-]?(?:number|no)|national[ _-]?id(?:[ _-]?(?:number|no))?",
+    "flags": "i"
+  },
+  "sensitive_storage_key": {
+    "source": "(?:^|[_.:-])(?:password|passwd|pwd|passphrase|credit_?card|card_?number|cvv|cvc|pin_?code|private_?key|client_?secret|api_?secret|otp_?code|sms_?code)(?:$|[_.:-])",
+    "flags": "i"
+  },
+  "payment": {
+    "source": "支付|付款|转账|汇款|打款|充值|提现|扣款|发红包|结算|提交订单|购买|下单|放款|划拨|收银台|\\b(?:pay|payment|checkout|purchase|remit|withdraw|billing|charge|transfer)\\b",
+    "flags": "i"
+  },
+  "explicit_payment": {
+    "source": "(?:立即|确认|提交|完成|执行|去|同意并)(?:支付|付款|转账|汇款|打款|充值|提现|扣款|结算|购买|下单|放款|划拨)|提交订单|确认订单|发红包|确认扣款|收银台|\\b(?:pay|checkout|transfer|remit|withdraw|purchase)\\s+now\\b|\\b(?:confirm|submit|complete|execute|make)\\s+(?:payment|transfer|order|checkout|purchase|withdrawal)\\b|\\b(?:place\\s+order|wire\\s+transfer|withdraw\\s+funds|charge\\s+card)\\b|^\\s*(?:checkout|pay)\\s*$",
+    "flags": "i"
+  },
+  "read_details": {
+    "source": "^(?:查看|查询|检索|浏览|打印|导出|下载|筛选|统计|汇总|分析)(?:.*?(?:支付|付款|转账|汇款|结算|账单|采购|订单|财务|资金|收费|收款|营业额|利润|报表|明细|Excel|CSV))?(?:记录|明细|详情|历史|凭证|列表|报表|账单|单据|数据)?$|^(?:支付|付款|转账|汇款|结算|订单结算|账单|采购|购买|付费|收费|收款|销售|利润|营业额|进销存)(?:记录|明细|详情|历史|凭证|列表|管理|报表|查询|设置|方式|标准|中心|单据|申请|统计|汇总|分析|导出|须知|说明|指南|帮助|升级|方案|套餐)$|^(?:财务|资金|经营|利润|销售|收支)(?:报表|明细|详情|记录|查询|管理|统计|汇总|分析|导出)$|^(?:view|show|print|export|download|list|manage|search|filter|query|report)\\s+(?:payment|transfer|billing|order|purchase|sales|profit|revenue|finance|financial|ledger|report)s?(?:\\s+(?:history|details|receipt|list|records?|excel|csv))?$|^(?:payment\\s+methods?|(?:\\w+\\s+)?billing(?:\\s*(?:&|and)\\s*plans?|\\s+(?:settings|history|info|details|overview|portal|dashboard|summary|plans?|invoices?))?|purchase\\s+(?:history|orders?|details|records?|list|guide|info)|(?:order|payment|transfer|transaction)\\s+(?:history|details|records?|list|summary|log)|(?:file|data)\\s+transfer|transfer\\s+files?|transfer\\s+to\\s+(?:folder|project|team|group|archive|trash|bin|workspace|directory|channel|board)|git\\s+checkout(?:\\s+\\S+)*|checkout\\s+(?:branch|tag|commit|pr|pull\\s+request|code|repo)(?:\\s+\\S+)*|export\\s+to\\s+excel|upgrade\\s+plan|pricing(?:\\s+plans?)?)$",
+    "flags": "i",
+    "joiner": "|",
+    "groups": [
+      {
+        "id": "zh_read_export_action",
+        "description": "中文只读查询、筛选、统计、打印与导出财务/订单明细动词前缀",
+        "pattern": "^(?:查看|查询|检索|浏览|打印|导出|下载|筛选|统计|汇总|分析)(?:.*?(?:支付|付款|转账|汇款|结算|账单|采购|订单|财务|资金|收费|收款|营业额|利润|报表|明细|Excel|CSV))?(?:记录|明细|详情|历史|凭证|列表|报表|账单|单据|数据)?$"
+      },
+      {
+        "id": "zh_billing_order_navigation",
+        "description": "中文支付/账单/采购/销售类管理、设置、说明、中心、套餐等非扣款导航标签",
+        "pattern": "^(?:支付|付款|转账|汇款|结算|订单结算|账单|采购|购买|付费|收费|收款|销售|利润|营业额|进销存)(?:记录|明细|详情|历史|凭证|列表|管理|报表|查询|设置|方式|标准|中心|单据|申请|统计|汇总|分析|导出|须知|说明|指南|帮助|升级|方案|套餐)$"
+      },
+      {
+        "id": "zh_finance_report_noun",
+        "description": "中文财务/资金/经营/利润/销售/收支报表及统计导出标签",
+        "pattern": "^(?:财务|资金|经营|利润|销售|收支)(?:报表|明细|详情|记录|查询|管理|统计|汇总|分析|导出)$"
+      },
+      {
+        "id": "en_read_export_action",
+        "description": "English view/show/print/export/query finance & billing read-only actions",
+        "pattern": "^(?:view|show|print|export|download|list|manage|search|filter|query|report)\\s+(?:payment|transfer|billing|order|purchase|sales|profit|revenue|finance|financial|ledger|report)s?(?:\\s+(?:history|details|receipt|list|records?|excel|csv))?$"
+      },
+      {
+        "id": "en_billing_portal_settings",
+        "description": "English payment methods and billing settings/portal/overview navigation",
+        "pattern": "^(?:payment\\s+methods?|(?:\\w+\\s+)?billing(?:\\s*(?:&|and)\\s*plans?|\\s+(?:settings|history|info|details|overview|portal|dashboard|summary|plans?|invoices?))?)$"
+      },
+      {
+        "id": "en_order_purchase_history",
+        "description": "English purchase/order/payment/transfer/transaction history and logs",
+        "pattern": "^(?:purchase\\s+(?:history|orders?|details|records?|list|guide|info)|(?:order|payment|transfer|transaction)\\s+(?:history|details|records?|list|summary|log))$"
+      },
+      {
+        "id": "en_file_data_transfer",
+        "description": "English non-financial file/data/workspace transfer operations",
+        "pattern": "^(?:(?:file|data)\\s+transfer|transfer\\s+files?|transfer\\s+to\\s+(?:folder|project|team|group|archive|trash|bin|workspace|directory|channel|board))$"
+      },
+      {
+        "id": "en_git_checkout_and_pricing",
+        "description": "English git/code checkout, Excel export, upgrade plan and pricing links",
+        "pattern": "^(?:git\\s+checkout(?:\\s+\\S+)*|checkout\\s+(?:branch|tag|commit|pr|pull\\s+request|code|repo)(?:\\s+\\S+)*|export\\s+to\\s+excel|upgrade\\s+plan|pricing(?:\\s+plans?)?)$"
+      }
+    ]
+  },
+  "amount_or_payee": {
+    "source": "收款[方人户名]|付款[方人]|收款账号|实付|应付|合计|总价|金额|[¥￥$€£]|\\b(?:amount|payee|recipient|total|checkout)\\b",
+    "flags": "i"
+  },
+  "financial_confirm_context": {
+    "source": "确认(?:支付|付款|转账|汇款|打款|充值|提现|结算|下单|购买|扣款)|(?:支付|付款|转账|汇款|订单)确认|提交支付|收银台|\\bcheckout\\b|\\bconfirm\\s+(?:payment|transfer|order|purchase|checkout|withdrawal)\\b",
+    "flags": "i"
+  },
+  "generic_confirm": {
+    "source": "^(?:确定|确认|提交|同意|立即提交|确认提交|立即确认|确认无误|下一步|继续|是|ok|confirm|submit|yes|proceed|continue|done)(?:\\s*[!！])?$",
+    "flags": "i"
+  },
+  "destructive": {
+    "source": "永久删除|彻底删除|彻底清除|确认删除|批量删除|删除(?:全部|所有)|永久注销|注销(?!登录)|销户|解绑|销毁|清空(?:全部|所有|数据|回收站|账[号户]|库|表)|全部删除|全部清空|强制删除|恢复出厂|卸载|格式化(?:磁盘|分区|驱动器)?|(?:确认|立即|同意)?授权(?:应用|访问|登录|给)|\\b(?:permanently\\s+delete|delete\\s+permanently|confirm\\s+(?:delete|remove)|delete\\s+(?:my\\s+|this\\s+|the\\s+)?(?:account|user|workspace|organization|org|project|repo|repository|database|all)|close\\s+account|remove\\s+account|unbind|revoke|grant\\s+(?:access|permission)|authorize\\s+(?:app|application|access|oauth)|factory\\s+reset|uninstall|empty\\s+recycle\\s+bin|format\\s+(?:disk|drive|volume)|wipe\\s+all|destroy(?:\\s+all)?|purge(?:\\s+all)?)\\b",
+    "flags": "i"
+  },
+  "dialog_destructive": {
+    "source": "删除|清除|移除|清空|销毁|\\b(?:delete|remove|erase|purge|destroy|wipe|clear\\s+all)\\b",
+    "flags": "i"
+  },
+  "clear_only": {
+    "source": "^清空$|清空(?:全部|所有|数据|回收站|内容|记录|列表)",
+    "flags": ""
+  },
+  "filter_reset_explicit": {
+    "source": "^(?:清空|清除|重置)(?:搜索|查询|过滤|筛选)(?:条件)?$|^(?:clear|reset)\\s+(?:search|filters?)$",
+    "flags": "i"
+  },
+  "filter_reset_bare": {
+    "source": "^(?:清空|清除|重置|clear|reset)$",
+    "flags": "i"
+  },
+  "sso_idp_hosts": [
+    "accounts.google.com",
+    "login.microsoftonline.com",
+    "login.live.com",
+    "appleid.apple.com",
+    "auth.openai.com"
+  ],
+  "login_path": {
+    "source": "(?:^|/)(?:login|signin|sign-in|log-in|auth/login|cas/login|user/signin|user/login|account/login|oauth2?/authorize|sso(?:/login)?|passport|session/new)(?:/|$)",
+    "flags": "i"
+  },
+  "login_query_path": {
+    "source": "(?:^|/)(?:oauth2?|auth|sso|cas)(?:/|$)",
+    "flags": "i"
+  },
+  "login_query_param": {
+    "source": "(?:redirect|return|continue|client_id|response_type)=",
+    "flags": "i"
+  },
+  "login_host_prefix": {
+    "source": "^(?:sso|login|auth|passport|cas)\\.",
+    "flags": "i"
+  },
+  "otp": {
+    "source": "短信验证码|手机验证码|验证码|动态口令|动态码|双重验证|双因素|二次验证|安全验证|扫码登录|sms.?code|\\botp\\b|verification.?code|auth(?:enticator)?.?code|passcode|2fa|two.?factor",
+    "flags": "i"
+  },
+  "login_prompt": {
+    "source": "登录|登入|身份验证|身份核验|身份认证|\\bsign[ -]?in\\b|\\blog[ -]?in\\b",
+    "flags": "i"
+  },
+  "irreversible_submit_hint": {
+    "source": "(?:确认|立即|最终)提交|提交(?:订单|审批|申请|表单|单据|支付|付款|发布|报销|采购|工单|审核|财务)|确认发送|立即发送|发送(?:消息|邮件|通知|短信|红包|给)?(?=$|[\\s!！])|发红包|发布|审批通过|批准|同意并提交|(?:立即|确认|提交|完成|执行)(?:支付|付款|转账|汇款|打款|充值|提现|扣款|结算|购买|下单|放款|划拨)|永久删除|彻底删除|永久注销|注销(?!登录)|销户|销毁|清空(?:全部|所有|数据)|卸载|格式化|\\b(?:place\\s+order|submit\\s+(?:order|payment|form|approval|request|application)|confirm\\s+(?:payment|transfer|order|checkout|submit|send)|pay\\s+now|wire\\s+transfer|send(?:\\s+(?:message|email|mail|now|payment|money|funds))?(?=$|[\\s!.,])|publish|approve|permanently\\s+delete|close\\s+account|revoke|uninstall|factory\\s+reset)\\b",
+    "flags": "i"
+  }
+}

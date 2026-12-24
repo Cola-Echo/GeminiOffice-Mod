@@ -1,0 +1,34 @@
+--- a/node_modules/@srbhptl39/mcp-superassistant-proxy/dist/gateways/configToStreamableHttp.js
++++ b/node_modules/@srbhptl39/mcp-superassistant-proxy/dist/gateways/configToStreamableHttp.js
+@@ -8,7 +8,7 @@
+ import { serializeCorsOrigin } from '../lib/serializeCorsOrigin.js';
+ import { loadConfig } from '../lib/config.js';
+ import { McpServerManager } from '../lib/mcpServerManager.js';
+-import { randomUUID } from 'node:crypto';
++import { durableOfficeSessions } from '../../../../../gateway-sessions.mjs';
+ import { SessionAccessCounter } from '../lib/sessionAccessCounter.js';
+ const setResponseHeaders = ({ res, headers, }) => Object.entries(headers).forEach(([key, value]) => {
+     res.setHeader(key, value);
+@@ -168,8 +168,11 @@
+     {
+         const transports = Object.create(null);
+         const idleTimeout = sessionTimeout ?? (stateless ? 30 * 60 * 1000 : null);
++        const officeSessions = durableOfficeSessions(configPath,port,streamableHttpPath,idleTimeout);
++        app.use(streamableHttpPath,officeSessions.middleware(id => Boolean(transports[id])));
+         const sessionCounter = idleTimeout
+             ? new SessionAccessCounter(idleTimeout, (sessionId) => {
++                officeSessions.forget(sessionId);
+                 logger.info(`Session ${sessionId} timed out, cleaning up`);
+                 const transport = transports[sessionId];
+                 if (transport) {
+@@ -194,8 +197,9 @@
+                 // New initialization request
+                 const server = new Server({ name: 'mcp-superassistant-proxy', version: getVersion() }, { capabilities: {} });
+                 transport = new StreamableHTTPServerTransport({
+-                    sessionIdGenerator: () => randomUUID(),
++                    sessionIdGenerator: () => officeSessions.newId(req),
+                     onsessioninitialized: (sessionId) => {
++                        officeSessions.issued(sessionId,req);
+                         transports[sessionId] = transport;
+                         sessionCounter?.inc(sessionId, 'session initialization');
+                     },
