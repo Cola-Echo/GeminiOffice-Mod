@@ -1,17 +1,25 @@
 ﻿<#
 .SYNOPSIS
-Safely sync modified GeminiOffice-Mod source files into an existing %LOCALAPPDATA%\GeminiOffice installation.
+Sync modified sources into an existing GeminiOffice or GeminiOffice-Mod installation.
 Creates a timestamped backup of overwritten files first and never touches user state/profiles.
 #>
 param(
-    [string]$TargetRoot = (Join-Path $env:LOCALAPPDATA 'GeminiOffice'),
+    [string]$TargetRoot,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
 
 $SourceRoot = $PSScriptRoot
-if (!(Test-Path -LiteralPath $TargetRoot)) {
-    throw "未找到目标安装目录：$TargetRoot。请先运行原安装包完成基础注册，或通过 -TargetRoot 指定目标路径。"
+if (!$PSBoundParameters.ContainsKey('TargetRoot')) {
+    $installed = @('GeminiOffice-Mod', 'GeminiOffice' | ForEach-Object { Join-Path $env:LOCALAPPDATA $_ } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+    if ($installed.Count -ne 1) {
+        throw '请用 -TargetRoot 指定安装目录。仅检测到 GeminiOffice-Mod 或 GeminiOffice 其中一个目录时才能自动选择。'
+    }
+    $TargetRoot = $installed[0]
+}
+if (!(Test-Path -LiteralPath $TargetRoot -PathType Container)) {
+    throw "未找到目标安装目录：$TargetRoot。请通过 -TargetRoot 指定已安装的目录。"
 }
 
 $Files = @(
@@ -24,32 +32,25 @@ $Files = @(
     'stop.ps1',
     'tool-catalog.mjs',
     'auto-insert/manifest.json',
-    'auto-insert/dom-selectors.json',
-    'auto-insert/business-bridge.js',
-    'auto-insert/business-site.html',
-    'auto-insert/drop-main.js',
-    'auto-insert/web-resilience.js',
-    'auto-insert/work-origin.js',
-    'auto-insert/workspace.js',
-    'auto-insert/context.js',
-    'auto-insert/context-memo.js',
-    'auto-insert/native-protocol.js',
-    'auto-insert/ide-widgets.js',
-    'auto-insert/image-relay.js',
-    'auto-insert/budget-planner.js',
-    'auto-insert/native-mcp-engine.js',
-    'auto-insert/conversation-view.js',
-    'auto-insert/conversation.css',
-    'auto-insert/relay-background.js',
-    'auto-insert/browser-tools.js',
+    'auto-insert/apply-update.html',
+    'auto-insert/apply-update.js',
     'auto-insert/browser-data.js',
-    'auto-insert/subagent-settings.js',
-    'auto-insert/swarm-client.js',
-    'auto-insert/swarm-panel.js',
-    'auto-insert/workspace-panel.js',
+    'auto-insert/browser-dom-kernel.js',
+    'auto-insert/browser-review.js',
+    'auto-insert/browser-tools.js',
+    'auto-insert/business-bridge.js',
+    'auto-insert/business-native.js',
+    'auto-insert/business-site.js',
     'auto-insert/card-studio.html',
     'auto-insert/card-studio.css',
     'auto-insert/card-studio.js',
+    'auto-insert/context-background.js',
+    'auto-insert/daily-cdp.js',
+    'auto-insert/daily-content.js',
+    'auto-insert/daily-native.js',
+    'auto-insert/history-background.js',
+    'auto-insert/notify-background.js',
+    'auto-insert/work-origin.js',
     'cua-v2/card-studio-api.mjs',
     'cua-v2/native-gateway.mjs',
     'cua-v2/executor-client.mjs',
@@ -62,6 +63,7 @@ $Files = @(
     'cua-v2/subagent-runner.mjs',
     'cua-v2/subagent-manager.mjs',
     'cua-v2/swarm-board.mjs',
+    'cua-v2/watch-engine.mjs',
     'cua-v2/receipt-minifier.mjs',
     'cua-v2/sdk-bridge-server.mjs',
     'office/LocalMediaHost.cs',
@@ -80,6 +82,15 @@ $Files = @(
     'office/reports.py',
     'office/gemini_office.py'
 )
+
+$Manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $SourceRoot 'auto-insert/manifest.json') | ConvertFrom-Json
+$Files += @(
+    $Manifest.content_scripts.js
+    $Manifest.content_scripts.css
+    $Manifest.background.service_worker
+    $Manifest.action.default_popup
+    $Manifest.web_accessible_resources.resources
+) | Sort-Object -Unique | ForEach-Object { "auto-insert/$_" }
 
 $BuiltinSkillsDir = Join-Path $SourceRoot 'office/builtin_skills'
 if (Test-Path -LiteralPath $BuiltinSkillsDir) {

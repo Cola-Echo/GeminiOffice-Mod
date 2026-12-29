@@ -2662,7 +2662,10 @@ export function createWatchOrchestrator({
     const wantEvents=new Set(Array.isArray(spec.events) && spec.events.length
       ? spec.events.map(e=>String(e).trim().toLowerCase())
       : ['create','modify']);
-    const patternRe=globToRegex(spec.filename_pattern || spec.pattern || spec.glob);
+    const pattern=spec.filename_pattern || spec.pattern || spec.glob;
+    const patternRe=globToRegex(typeof pattern==='string'?pattern.replaceAll('\\','/'):pattern);
+    const recursive=isDir && Boolean(spec.recursive);
+    const matches=rel=>!patternRe || patternRe.test(basename(rel)) || patternRe.test(rel);
     let contentRegex=null;
     const rawContentRe=spec.content_regex || spec.until_regex;
     if (rawContentRe) {
@@ -2676,22 +2679,23 @@ export function createWatchOrchestrator({
     const targetLeaf=isDir?null:basename(targetPath);
     const targetLeafLow=targetLeaf?targetLeaf.toLowerCase():null;
 
-    // Baseline for single-file mode (zero directory enumeration!).
-    const knownMeta=new Map();
-    if (!isDir) {
-      knownMeta.set(targetLeafLow,initialStat?{exists:true,size:initialStat.size,mtimeMs:initialStat.mtimeMs}:{exists:false,size:0,mtimeMs:0});
-    } else {
-      // One-time lightweight baseline for immediate children (only when directory mode needs create vs modify distinction).
-      try {
-        const items=await readdir(watchRoot,{withFileTypes:true});
-        for (const ent of items.slice(0,2000)) {
-          if (ent.isFile() && (!patternRe || patternRe.test(ent.name))) {
-            const st=await stat(join(watchRoot,ent.name)).catch(()=>null);
-            if (st) knownMeta.set(ent.name.toLowerCase(),{exists:true,size:st.size,mtimeMs:st.mtimeMs});
-          }
+    async function* matchingFiles() {
+      const dirs=[''];
+      while (dirs.length && !signal.aborted && Date.now()<entry.record.deadline_at) {
+        const dir=dirs.pop();
+        const entries=await readdir(join(watchRoot,dir),{withFileTypes:true}).catch(error=>{
+          if (dir && error.code==='ENOENT') return [];
+          throw error;
+        });
+        for (const ent of entries) {
+          const rel=dir?dir+'/'+ent.name:ent.name;
+          if (recursive && ent.isDirectory()) dirs.push(rel);
+          if (ent.isFile() && matches(rel)) yield rel;
         }
-      } catch {}
+      }
     }
+
+    const knownMeta=new Map();
 
     const pendingNames=new Set();
     let wakeResolve=null,debounceTimer=null,watcherError=null;
@@ -2707,7 +2711,7 @@ export function createWatchOrchestrator({
 
     let watcher=null;
     try {
-      watcher=fsWatch(watchRoot,{persistent:false,recursive:isDir && Boolean(spec.recursive)},(evType,filename)=>{
+      watcher=fsWatch(watchRoot,{persistent:false,recursive},(evType,filename)=>{
         const rel=typeof filename==='string' && filename.trim()?filename.replaceAll('\\','/'):null;
         if (!isDir) {
           if (!rel || basename(rel).toLowerCase()===targetLeafLow) {
@@ -2717,8 +2721,7 @@ export function createWatchOrchestrator({
           return;
         }
         if (rel) {
-          const leaf=basename(rel);
-          if (!patternRe || patternRe.test(leaf) || patternRe.test(rel)) {
+          if (matches(rel)) {
             pendingNames.add(rel);
             scheduleWake();
           }
@@ -2747,6 +2750,7 @@ export function createWatchOrchestrator({
 
     // Catch creation/modification that occurred in the window between initialStat and fsWatch attach.
     if (!isDir) {
+      knownMeta.set(targetLeafLow,initialStat?{exists:true,size:initialStat.size,mtimeMs:initialStat.mtimeMs}:{exists:false,size:0,mtimeMs:0});
       const postAttach=await stat(targetPath).catch(()=>null);
       const prev=knownMeta.get(targetLeafLow);
       if ((!prev?.exists && postAttach?.isFile()) ||
@@ -2756,6 +2760,26 @@ export function createWatchOrchestrator({
     }
 
     try {
+      if (isDir) {
+        const batch=[];
+        const snapshot=()=>Promise.all(batch.splice(0).map(async rel=>{
+          const st=await stat(join(watchRoot,rel)).catch(error=>{
+            if (error.code!=='ENOENT') throw error;
+          });
+          // A queued event may already be reflected in this first stat.
+          if (pendingNames.has(rel)) {
+            if (!st || st.birthtimeMs<entry.record.started_at) knownMeta.set(rel.toLowerCase(),{exists:true});
+            return;
+          }
+          if (st) knownMeta.set(rel.toLowerCase(),{exists:true,size:st.size,mtimeMs:st.mtimeMs});
+        }));
+        for await (const rel of matchingFiles()) {
+          if (signal.aborted || Date.now()>=entry.record.deadline_at) break;
+          batch.push(rel);
+          if (batch.length===32) await snapshot();
+        }
+        await snapshot();
+      }
       while (!signal.aborted && Date.now()<entry.record.deadline_at) {
         if (watcherError) {
           await emitEvent(entry,'failed',`文件监听异常：${watcherError.message}`,{path:targetPath},{ok:false,error:watcherError.message,path:targetPath});
@@ -2764,14 +2788,11 @@ export function createWatchOrchestrator({
         if (pendingNames.size>0) {
           const batch=[...pendingNames];
           pendingNames.clear();
-          const candidates=[];
+          const candidates=new Set(batch);
           if (batch.includes('*') && isDir) {
-            const names=await readdir(watchRoot).catch(()=>[]);
-            for (const n of names) {
-              if (!patternRe || patternRe.test(n)) candidates.push(n);
-            }
-          } else {
-            candidates.push(...batch);
+            candidates.delete('*');
+            for await (const rel of matchingFiles()) candidates.add(rel);
+            for (const [rel,meta] of knownMeta) if (meta.exists) candidates.add(rel);
           }
 
           for (const relName of candidates) {

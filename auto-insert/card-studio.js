@@ -93,7 +93,10 @@
     ['secret_peek', '日记/搜索彩蛋'],
     ['ensemble_pov', '群像侧面'],
     ['route_matrix', '开场路线指南'],
-    ['model_patch', '模型防崩补丁']
+    ['model_patch', '模型防崩补丁'],
+    ['character_drive', '人物动机与独立生活'],
+    ['voice_fingerprint', '语言指纹'],
+    ['relationship_arc', '关系演变']
   ]);
 
   const RICHNESS_MODULE_IDS = new Set(RICHNESS_MODULES.map(([id]) => id));
@@ -107,6 +110,7 @@
   }
 
   function currentNsfwRegister(thread = state.thread) {
+    if (currentNsfwMode(thread) === 'none') return 'auto';
     return NSFW_REGISTERS.some(([k]) => k === thread?.nsfwRegister) ? thread.nsfwRegister : 'auto';
   }
 
@@ -417,8 +421,19 @@
     clicheHits: [],
     clicheChecked: new Set(),
     clicheReplacements: new Map(), // hit_id -> string
-    clicheUndoStack: [], // Array<{ cardJson: string, label: string }>
-    clicheScannedOnce: false
+    clicheUndoStack: [],
+    clicheScannedOnce: false,
+
+    // Statusbar & Regex Preview state
+    previewSource: 'first_mes',
+    previewCustomText: '',
+    previewIncludePending: true,
+    previewPlacement: 2,
+    previewTheme: 'auto',
+    previewViewport: 'desktop',
+    previewUserName: '你',
+    previewVarsText: '',
+    previewEditingRegexIdx: -1
   };
 
   // DOM helpers (strict DOM element construction)
@@ -482,20 +497,93 @@
       .filter(Boolean);
   }
 
+  // Keepalive port so Chrome MV3 Service Worker stays alive while Card Studio is open.
+  let keepalivePort = null;
+  let keepalivePingTimer = 0;
+  let keepaliveReconnectTimer = 0;
+  let pageUnloading = false;
+  window.addEventListener('pagehide', () => {
+    pageUnloading = true;
+    clearInterval(keepalivePingTimer);
+    clearTimeout(keepaliveReconnectTimer);
+  });
+
+  function connectKeepalivePort() {
+    if (pageUnloading || keepalivePort || !chrome?.runtime?.connect) return;
+    try {
+      const port = chrome.runtime.connect({ name: 'go-card-studio-tab' });
+      keepalivePort = port;
+      clearInterval(keepalivePingTimer);
+      keepalivePingTimer = setInterval(() => {
+        if (keepalivePort !== port) return;
+        try {
+          port.postMessage({ type: 'ping', ts: Date.now() });
+        } catch {
+          clearInterval(keepalivePingTimer);
+          keepalivePort = null;
+          if (!pageUnloading) {
+            clearTimeout(keepaliveReconnectTimer);
+            keepaliveReconnectTimer = setTimeout(connectKeepalivePort, 2000);
+          }
+        }
+      }, 20000);
+      port.onDisconnect.addListener(() => {
+        void chrome.runtime?.lastError;
+        if (keepalivePort === port) {
+          keepalivePort = null;
+          clearInterval(keepalivePingTimer);
+        }
+        if (!pageUnloading) {
+          clearTimeout(keepaliveReconnectTimer);
+          keepaliveReconnectTimer = setTimeout(connectKeepalivePort, 2000);
+        }
+      });
+    } catch {
+      keepalivePort = null;
+    }
+  }
+
+  const RETRYABLE_STUDIO_OPS = new Set([
+    'card_studio_agent_status',
+    'card_studio_get_prefs',
+    'card_studio_list_projects',
+    'subagent_get_config'
+  ]);
+  const TRANSIENT_RPC_RE = /message port closed|channel closed|本机连接中断|未响应|disconnected|could not establish connection/i;
+
   // RPC Bridge to relay-background.js -> executor-server.mjs
   async function studioRpc(op, payload = {}) {
     if (!chrome?.runtime?.sendMessage) {
       throw Error('浏览器扩展通信不可用，请确认从扩展内部打开此页面。');
     }
-    const res = await chrome.runtime.sendMessage({
-      type: 'gemini-office:card-studio-rpc',
-      op,
-      ...payload
-    });
-    if (!res || typeof res !== 'object') {
-      throw Error('本机服务未响应，请确认 GeminiOffice 后台助手已启动。');
+    const maxAttempts = RETRYABLE_STUDIO_OPS.has(op) ? 4 : 1;
+    const delays = [400, 900, 1800];
+    let lastErr = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: 'gemini-office:card-studio-rpc',
+          op,
+          ...payload
+        });
+        if (!res || typeof res !== 'object') {
+          throw Error('本机服务未响应，请确认 GeminiOffice 后台助手已启动。');
+        }
+        if (res.ok === false && attempt < maxAttempts - 1 && TRANSIENT_RPC_RE.test(String(res.error || ''))) {
+          await new Promise(resolve => setTimeout(resolve, delays[attempt] || 1500));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < maxAttempts - 1 && TRANSIENT_RPC_RE.test(String(err?.message || err))) {
+          await new Promise(resolve => setTimeout(resolve, delays[attempt] || 1500));
+          continue;
+        }
+        throw err;
+      }
     }
-    return res;
+    throw lastErr || Error('本机服务未响应，请确认 GeminiOffice 后台助手已启动。');
   }
 
   async function callSkill(action, params = {}) {
@@ -610,9 +698,18 @@
     }
   }
 
+  let simulationVersion = 0;
+  function invalidateSimulation() {
+    simulationVersion++;
+    state.simResult = null;
+    document.querySelector('#cs-simulator-card .cs-drawer')?.remove();
+  }
+
   function markDirty() {
     state.agentUndo = null;
-    state.simResult = null;
+    invalidateSimulation();
+    state.clicheHits = [];
+    state.clicheScannedOnce = false;
     state.revision++;
     state.dirty = true;
     recomputeLiveTokens();
@@ -668,15 +765,83 @@
     }
   }
 
-  function storeThread(thread = state.thread) {
-    clearTimeout(savingThreads.get(thread));
-    savingThreads.delete(thread);
-    return chrome.storage.local.set({ [thread.key]: thread }).catch(err => {
-      showNotice(`对话暂未保存到浏览器：${err.message}`, 'error', 0);
+  const THREAD_DB_NAME = 'go-card-studio-db';
+  const THREAD_STORE_NAME = 'threads';
+  let threadDbPromise = null;
+
+  function openThreadDb() {
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    if (!threadDbPromise) {
+      threadDbPromise = new Promise(resolve => {
+        try {
+          const req = indexedDB.open(THREAD_DB_NAME, 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(THREAD_STORE_NAME)) {
+              db.createObjectStore(THREAD_STORE_NAME);
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => { threadDbPromise = null; resolve(null); };
+          req.onblocked = () => resolve(null);
+        } catch {
+          threadDbPromise = null;
+          resolve(null);
+        }
+      });
+    }
+    return threadDbPromise;
+  }
+
+  async function idbGetThread(key) {
+    const db = await openThreadDb();
+    if (!db) return undefined;
+    return new Promise(resolve => {
+      try {
+        const tx = db.transaction(THREAD_STORE_NAME, 'readonly');
+        const req = tx.objectStore(THREAD_STORE_NAME).get(key);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(undefined);
+      } catch {
+        resolve(undefined);
+      }
     });
   }
 
+  async function idbSetThread(key, value) {
+    const db = await openThreadDb();
+    if (!db) return false;
+    return new Promise((resolve, reject) => {
+      try {
+        const tx = db.transaction(THREAD_STORE_NAME, 'readwrite');
+        tx.objectStore(THREAD_STORE_NAME).put(value, key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error || Error('IndexedDB 写入失败'));
+        tx.onabort = () => reject(tx.error || Error('IndexedDB 写入中断'));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function storeThread(thread = state.thread) {
+    if (!thread || !thread.key) return Promise.resolve();
+    clearTimeout(savingThreads.get(thread));
+    savingThreads.delete(thread);
+    return idbSetThread(thread.key, thread)
+      .then(savedToIdb => {
+        if (savedToIdb) return;
+        return chrome.storage.local.set({ [thread.key]: thread });
+      })
+      .catch(idbErr => {
+        return chrome.storage.local.set({ [thread.key]: thread }).catch(err => {
+          showNotice(`对话暂未保存到浏览器：${err?.message || idbErr?.message || '未知错误'}`, 'error', 0);
+        });
+      });
+  }
+
   function scheduleThreadSave(thread) {
+    if (!thread || !thread.key) return;
     clearTimeout(savingThreads.get(thread));
     savingThreads.set(thread, setTimeout(() => storeThread(thread), 300));
   }
@@ -685,26 +850,57 @@
   async function projectThread(sourceDir, card) {
     const key = 'go-card-agent:' + sourceDir.toLowerCase();
     if (threads.has(key)) return threads.get(key);
-    const saved = (await chrome.storage.local.get(key))[key];
+    let saved = await idbGetThread(key);
+    let migratedFromLocal = false;
+    if (!saved && chrome?.storage?.local?.get) {
+      try {
+        saved = (await chrome.storage.local.get(key))[key];
+        if (saved) migratedFromLocal = true;
+      } catch {}
+    }
     const thread = saved || {
       key, chat: [], draft: '', changes: [], mode: 'edit', excluded: [], pinned: [], structure: 0,
       greeting: card.alternate_greetings?.length && card.first_mes.trim().length < 24 ? 'alt:1' : 'first_mes'
     };
-    if (thread.starting && !thread.run_id) thread.draft ||= thread.lastPrompt;
+    if (!Array.isArray(thread.chat)) thread.chat = [];
+    if (!Array.isArray(thread.changes)) thread.changes = [];
+    if (!Array.isArray(thread.excluded)) thread.excluded = [];
+    if (!Array.isArray(thread.pinned)) thread.pinned = [];
+    if (typeof thread.draft !== 'string') thread.draft = String(thread.lastPrompt || '');
+    if (thread.starting && !thread.run_id) thread.draft = thread.draft || String(thread.lastPrompt || '');
     thread.starting = false;
     threads.set(key, thread);
-    if (thread.run_id) void followRun(thread);
+    if (migratedFromLocal) {
+      const ok = await idbSetThread(key, thread).catch(() => false);
+      if (ok && chrome?.storage?.local?.remove) {
+        chrome.storage.local.remove(key).catch(() => {});
+      }
+    }
+    if (thread.run_id) void followRun(thread, { initialResume: true });
     return thread;
   }
 
   let loadingProject = 0;
+  function selectOpening(thread, routeId) {
+    thread.greeting = routeId;
+    const preset = thread.routePresets?.[routeId];
+    if (!preset) return;
+    thread.pinned = [...preset.pinned];
+    thread.excluded = [...preset.excluded];
+  }
+
   async function loadProjectFromSource({ sourceDir = '', inputPath = '' } = {}) {
     if (state.dirty && !confirm('当前编辑尚未保存。放弃编辑并切换工程？')) return false;
     const ticket = ++loadingProject;
+    const revision = state.revision;
     const res = await callSkill('load_project', sourceDir ? { source_dir:sourceDir } : { input_path:inputPath });
     const thread = await projectThread(res.source_dir, res.card);
     if (ticket !== loadingProject) return false;
-    if (thread.greeting !== 'first_mes' && entryIndex(thread.greeting) >= (res.card.alternate_greetings || []).length) thread.greeting = 'first_mes';
+    if (revision !== state.revision) {
+      showNotice('加载期间原工程有新编辑，已取消切换。', 'info');
+      return false;
+    }
+    if (thread.greeting !== 'first_mes' && entryIndex(thread.greeting) >= (res.card.alternate_greetings || []).length) selectOpening(thread, 'first_mes');
     state.sourceDir = res.source_dir;
     state.outputDir = res.output_dir;
     state.thread = thread;
@@ -730,6 +926,10 @@
     state.clicheReplacements.clear();
     state.clicheUndoStack = [];
     state.clicheScannedOnce = false;
+    state.previewSource = state.selectedGreetingIdx > 0 ? 'alt:' + state.selectedGreetingIdx : 'first_mes';
+    state.previewCustomText = '';
+    state.previewVarsText = '';
+    state.previewEditingRegexIdx = -1;
     stepView('agent');
     renderAll();
     await refreshProjectList();
@@ -739,9 +939,10 @@
   async function saveCurrentProject(silent = false) {
     if (!state.card) throw Error('请先新建或打开工程。');
     const card = state.card;
+    const sourceDir = state.sourceDir;
     const revision = state.revision;
     const res = await callSkill('save_project', {
-      card, source_dir: state.sourceDir,
+      card, source_dir: sourceDir,
       ...(state.pendingAvatarPath ? {avatar_path:state.pendingAvatarPath} : {})
     });
     if (state.card !== card || revision !== state.revision) throw Error('保存期间编辑内容发生变化。请再次保存最新内容。');
@@ -752,17 +953,18 @@
     state.dirty = false;
     renderTopbar();
     await refreshProjectList();
-    if (!silent) showNotice('已保存当前工程，待审提案未写入。', 'ok');
-    return res;
+    if (!silent && state.card === card) showNotice('已保存当前工程，待审提案未写入。', 'ok');
+    return sourceDir;
   }
 
   function openPackDialog() {
-    if (state.card.kind === 'worldbook') {
+    const card = state.card;
+    if (card.kind === 'worldbook') {
       openModal('导出独立世界书', body => {
         body.append(el('p', '保存当前编辑并导出世界书 JSON，未采纳的提案将保留在工作台。'));
       }, (foot, close) => foot.append(makeBtn('保存并导出', async () => {
-        await saveCurrentProject(true);
-        const result = await callSkill('pack_worldbook', { source_dir:state.sourceDir });
+        const result = await callSkill('pack_worldbook', { source_dir: await saveCurrentProject(true) });
+        if (state.card !== card) return;
         close();
         showNotice('已导出至 ' + result.output_path,'ok');
       }, 'cs-btn cs-btn-primary')));
@@ -797,13 +999,13 @@
           if (fmtJson) formats.push('json');
           if (fmtWb) formats.push('worldbook');
           if (!formats.length) throw Error('请至少勾选一种导出格式');
-          await saveCurrentProject(true);
           const customDir = outInput.value.trim();
           const res = await callSkill('pack', {
-            source_dir: state.sourceDir,
+            source_dir: await saveCurrentProject(true),
             formats,
             ...(customDir ? { output_dir: customDir } : {})
           });
+          if (state.card !== card) return;
           state.outputDir = res.output_dir || state.outputDir;
           state.lastPackedArtifacts = res.artifacts || {};
           state.validation = res.validation || state.validation;
@@ -835,8 +1037,8 @@
       ['blue_only', '纯常驻蓝灯']
     ], 'auto');
     const formatSel = makeSelect(CONTENT_FORMATS, 'auto');
-    const nsfwModeSel = makeSelect(NSFW_MODES, 'auto');
     const nsfwRegSel = makeSelect(NSFW_REGISTERS, 'auto');
+    const nsfwModeSel = makeSelect(NSFW_MODES, 'auto', mode => { nsfwRegSel.disabled = mode === 'none'; });
     const detailSel = makeSelect(DETAIL_LEVELS, 'auto');
     const selectedModules = new Set();
 
@@ -1103,8 +1305,11 @@
       const location = el('div','','cs-side-block');
       const path = state.lastPackedArtifacts?.png || state.lastPackedArtifacts?.charx || state.lastPackedArtifacts?.card_json || state.outputDir;
       location.append(makeBtn('打开成品目录',async () => {
-        const r = await studioRpc('open_local_file',{path,mode:/\.(png|charx|json)$/i.test(path) ? 'reveal':'open'});
-        if (!r.ok) throw Error(r.error || '无法打开成品目录');
+        let r = await studioRpc('open_local_file',{path,mode:/\.(png|charx|json)$/i.test(path) ? 'reveal':'open'});
+        if (!r?.ok && state.sourceDir && path !== state.sourceDir) {
+          r = await studioRpc('open_local_file',{path:state.sourceDir,mode:'open'});
+        }
+        if (!r?.ok) throw Error(r?.error || '无法打开成品目录');
       },'cs-btn cs-btn-sm'));
       side.append(location);
     }
@@ -1128,7 +1333,10 @@
     const defs = [
       {id:'review', label:count ? `提案 (${count})` : '原稿与提案'},
       ...(state.card?.kind === 'worldbook' ? [] : [{id:'persona', label:'人设与开场'}]),
-      {id:'lorebook', label:'世界书'}, {id:'cliche', label:'去八股'}, {id:'settings', label:'模型'}
+      {id:'lorebook', label:'世界书'},
+      ...(state.card?.kind === 'worldbook' ? [] : [{id:'statusbar', label:'状态栏预览'}]),
+      {id:'cliche', label:'去八股'},
+      {id:'settings', label:'模型'}
     ];
     nav.replaceChildren(...defs.map(d => {
       const b = el('button', d.label, 'cs-tab-btn' + (state.activeTab === d.id ? ' is-active' : ''));
@@ -1231,7 +1439,10 @@
     const modelIn = el('input'); modelIn.type = 'text'; modelIn.value = existing?.model || 'deepseek-chat';
     const tempIn = el('input'); tempIn.type = 'number'; tempIn.step = '0.05'; tempIn.min = '0'; tempIn.max = '2';
     tempIn.value = String(existing?.temperature ?? 0.65);
-    const maxTokIn = el('input'); maxTokIn.type = 'number'; maxTokIn.value = String(existing?.max_tokens || 4096);
+    const maxTokIn = el('input'); maxTokIn.type = 'number'; maxTokIn.min = '256'; maxTokIn.max = '65536';
+    maxTokIn.value = String(existing?.max_tokens || 4096);
+    const timeoutIn = el('input'); timeoutIn.type = 'number'; timeoutIn.min = '30'; timeoutIn.max = '1800'; timeoutIn.step = '30';
+    timeoutIn.value = String(existing?.timeout_seconds || 600);
 
     for (const vp of VENDOR_PRESETS) {
       presetRow.append(makeBtn(vp.label, () => {
@@ -1271,7 +1482,8 @@
       makeField('API 密钥 (DPAPI 本机加密)', keyIn),
       makeField('模型名称 (Model)', modelRow),
       makeField('采样温度 (Temperature)', tempIn),
-      makeField('最大输出 Tokens', maxTokIn)
+      makeField('最大输出 Tokens', maxTokIn),
+      makeField('单轮超时（秒 · 建议 600）', timeoutIn)
     );
     drawer.append(grid, modelSelectSlot);
 
@@ -1296,7 +1508,8 @@
           model: modelIn.value.trim(),
           ...(keyIn.value.trim() ? { api_key: keyIn.value.trim() } : {}),
           temperature: Number(tempIn.value),
-          max_tokens: Number(maxTokIn.value) || 4096,
+          max_tokens: Math.max(256, Math.min(65536, Number(maxTokIn.value) || 4096)),
+          timeout_seconds: Math.max(30, Math.min(1800, Number(timeoutIn.value) || 600)),
           enabled: true
         });
         if (!saved?.ok) throw Error(saved?.error || '保存 API 配置失败');
@@ -1381,13 +1594,57 @@
     }
   }
 
-  async function followRun(thread) {
+  const activeRunLoops = new Set();
+
+  async function followRun(thread, { initialResume = false } = {}) {
     const id = thread.run_id;
+    if (!id || activeRunLoops.has(id)) return;
+    activeRunLoops.add(id);
+    let transientFailures = 0;
+    let lastKnownSteps = [];
+    const loopStartedAt = Date.now();
     try {
       while (thread.run_id === id) {
-        const status = await studioRpc('card_studio_agent_status', {run_id:id});
+        let status;
+        try {
+          status = await studioRpc('card_studio_agent_status', { run_id: id });
+        } catch (rpcErr) {
+          const msg = String(rpcErr?.message || rpcErr || '');
+          if (transientFailures < 6 && TRANSIENT_RPC_RE.test(msg)) {
+            transientFailures++;
+            renderRun(thread, {
+              stage: `正在重连本机服务（${transientFailures}/6）`,
+              elapsed_ms: Date.now() - loopStartedAt,
+              steps: lastKnownSteps
+            });
+            await new Promise(resolve => setTimeout(resolve, 1500));
+            continue;
+          }
+          throw rpcErr;
+        }
         if (thread.run_id !== id) return;
-        if (!status.ok || status.error) throw Error(status.error);
+        if (status?.ok === false) {
+          const errStr = String(status.error || '查询任务状态失败');
+          if (transientFailures < 6 && TRANSIENT_RPC_RE.test(errStr)) {
+            transientFailures++;
+            renderRun(thread, {
+              stage: `正在重连本机服务（${transientFailures}/6）`,
+              elapsed_ms: Date.now() - loopStartedAt,
+              steps: lastKnownSteps
+            });
+            await new Promise(resolve => setTimeout(resolve, 1500));
+            continue;
+          }
+          if (initialResume && /任务已过期|本地服务已重启/.test(errStr)) {
+            if (!thread.draft) thread.draft = String(thread.lastPrompt || '');
+            showNotice('上次未完成的制卡任务已过期或本地服务已重启，草稿已保留。', 'info', 8000);
+            return;
+          }
+          throw Error(errStr);
+        }
+        transientFailures = 0;
+        if (Array.isArray(status.steps)) lastKnownSteps = status.steps;
+        if (status.error) throw Error(status.error);
         if (status.done) {
           const result = status.result;
           const mode = thread.runningMode;
@@ -1435,9 +1692,10 @@
         await new Promise(resolve => setTimeout(resolve, 800));
       }
     } catch (err) {
-      thread.chat.push({role:'error',content:err.message,mode:thread.runningMode});
-      if (!thread.draft) thread.draft = thread.lastPrompt;
+      thread.chat.push({role:'error',content:String(err?.message || err || '任务未完成'),mode:thread.runningMode});
+      if (!thread.draft) thread.draft = String(thread.lastPrompt || '');
     } finally {
+      activeRunLoops.delete(id);
       if (thread.run_id === id) {
         thread.run_id = '';
         delete thread.loreIds;
@@ -1460,6 +1718,7 @@
 
   async function sendTurn() {
     const t = state.thread;
+    t.draft = typeof t.draft === 'string' ? t.draft : '';
     const message = t.draft.trim();
     if (t.run_id || t.starting || !message) return;
     const profile = state.profiles.find(p => p.id === state.prefs.selected_profile_id && p.enabled !== false);
@@ -1469,8 +1728,19 @@
     }
     const scope = currentScope(t);
     const mode = t.mode;
-    const history = t.chat.filter(m => m.scope === scope && (m.mode === 'play') === (mode === 'play'))
-      .slice(-16).map(({role, content}) => ({role,content}));
+    const scopedMsgs = t.chat.filter(m => m.scope === scope && (m.mode === 'play') === (mode === 'play'));
+    const paired = [];
+    for (let i = 0; i < scopedMsgs.length; i++) {
+      const m = scopedMsgs[i];
+      if (m.role === 'user') {
+        const next = scopedMsgs[i + 1];
+        if (next && next.role === 'assistant') {
+          paired.push({ role: 'user', content: m.content }, { role: 'assistant', content: next.content });
+          i++;
+        }
+      }
+    }
+    const history = paired.slice(-16);
     const pending = mode === 'edit' ? t.changes.filter(c => !c.local && c.scope === scope && c.selected)
       .map(({target,title,text,partial,before,meta,regex,script,depthPrompt,bundle,dialect,hasTextChange,hasMetaChange}) => ({
         target, title, text, find:partial ? before : undefined,
@@ -1543,8 +1813,9 @@
     const dialectSel = makeSelect(VAR_DIALECTS, currentVarDialect(t));
     const formatSel = makeSelect(CONTENT_FORMATS, currentContentFormat(t));
     const detailSel = makeSelect(DETAIL_LEVELS, currentDetailLevel(t));
-    const nsfwModeSel = makeSelect(NSFW_MODES, currentNsfwMode(t));
-    const nsfwRegSel = makeSelect(NSFW_REGISTERS, currentNsfwRegister(t));
+    const nsfwRegSel = makeSelect(NSFW_REGISTERS, t.nsfwRegister || 'auto');
+    const nsfwModeSel = makeSelect(NSFW_MODES, currentNsfwMode(t), mode => { nsfwRegSel.disabled = mode === 'none'; });
+    nsfwRegSel.disabled = nsfwModeSel.value === 'none';
     const selectedModules = new Set(currentRichnessModules(t));
     const materialSelects = [];
     const routeBadge = el('span', '', 'cs-badge');
@@ -1711,13 +1982,14 @@
     clear.disabled = running || !t.chat.length;
     head.append(clear);
     const choose = (mode,text) => {
+      const safeText = typeof text === 'string' ? text : '';
       t.mode = mode;
-      t.draft = text;
+      t.draft = safeText;
       scheduleThreadSave(t);
       renderAgent();
       const area = document.getElementById('cs-composer');
       area.focus();
-      area.setSelectionRange(text.length,text.length);
+      area.setSelectionRange(safeText.length,safeText.length);
     };
     if (!t.chat.length) {
       const welcome = el('div','','cs-welcome');
@@ -1729,15 +2001,19 @@
         ['edit','设计绿灯词条','请先查阅 worldbook-ccv3 规范，为当前世界书补充或重构按需绿灯词条（复合条件、防递归），并用 simulate 验证无日常误触。']
       ] : [
         ['edit','完善人物','根据卡内经历完善人物的日常目标、误解和冲突修复，给出有原文依据的局部修改。'],
-        ['edit','亲密关系','结合成年角色的性格，补充亲密偏好、主动与拒绝、事后及次日变化。沿用当前开场的关系阶段。'],
         ['edit','设计绿灯世界书','请先查阅 worldbook-ccv3 规范，将适合按需触发的场景、NPC 与阶段设定设计为绿灯词条（复合条件 + 防递归），并用 simulate 验证无日常误触。'],
         ['edit','配置 MVU/状态栏','请先查阅 mvu-frontend-regex 规范，结合本卡设定设计轻量 MVU 变量或折叠状态栏套件，用 mvu_bundle 一次性提交。'],
-        ['edit','双层 NSFW 私密档案','请先查阅 nsfw-intimate-format 规范，针对明确成年角色与当前开场关系阶段，设计双层私密档案（character_intimate_profile + nsfw_writing_guide），保持零油腻八股并先给出待审提案。'],
         ['edit','手机与日记彩蛋模块','请先查阅 card-and-worldbook-formats 规范，为当前角色设计线上手机人设、私密日记/搜索记录彩蛋及按需绿灯词条，并配合 simulate 验证零日常误触。'],
         ['edit','另写开场','查阅已有开场，新增一条不同矛盾和接话方式的差分开场。'],
         ['ask','检查全卡','检查当前卡的设定冲突、重复行为和八股，列出具体原文与改进方向。'],
         ['play','试演一轮','沿当前开场接戏。我的回应是：']
       ];
+      if (state.card.kind !== 'worldbook' && currentNsfwMode(t) !== 'none') {
+        tasks.push(
+          ['edit','亲密关系','沿用当前开场，结合明确成年角色的性格，分别写吸引、信任与承诺，给出主动、拒绝和次日相处的具体例子。'],
+          ['edit','双层 NSFW 私密档案','请先查阅 nsfw-intimate-format 规范，针对明确成年角色与当前开场关系阶段，设计双层私密档案（character_intimate_profile + nsfw_writing_guide），保持角色口吻，先给出待审提案。']
+        );
+      }
       const examples = el('div','','cs-suggestions');
       for (const [mode,title,prompt] of tasks) examples.append(makeBtn(title,()=>choose(mode,prompt),'cs-btn cs-shortcut'));
       welcome.append(examples);
@@ -1837,8 +2113,8 @@
       const nsfwRow = el('div', '', 'cs-craft-selects');
       const nsfwModeQuick = makeSelect(NSFW_MODES, currentNsfwMode(t), v => {
         t.nsfwMode = v;
-        refreshCraftBadge();
         scheduleThreadSave(t);
+        renderAgent();
       }, 'cs-mini-select');
       nsfwModeQuick.setAttribute('aria-label', 'NSFW 模式');
       nsfwModeQuick.disabled = running;
@@ -1848,7 +2124,7 @@
         scheduleThreadSave(t);
       }, 'cs-mini-select');
       nsfwRegQuick.setAttribute('aria-label', '描写尺度');
-      nsfwRegQuick.disabled = running;
+      nsfwRegQuick.disabled = running || currentNsfwMode(t) === 'none';
       const nmWrap = el('label', '', 'cs-mini-field');
       nmWrap.append(el('span', 'NSFW'), nsfwModeQuick);
       const nrWrap = el('label', '', 'cs-mini-field');
@@ -1894,7 +2170,7 @@
     area.id = 'cs-composer';
     area.rows = 3;
     area.setAttribute('aria-label','发给制卡 Agent');
-    area.value = t.draft;
+    area.value = typeof t.draft === 'string' ? t.draft : '';
     area.placeholder = {edit:'描述想改什么，例如“只改最后一句，让他少说点”',ask:'提问或检查设定，这一轮只分析',play:'输入你的台词或动作，试演不会改卡'}[t.mode];
     area.oninput = () => { t.draft = area.value; scheduleThreadSave(t); };
     const sendBar = el('div','','cs-compose-controls');
@@ -2151,8 +2427,8 @@
     return draft.regex_scripts;
   }
 
-  function buildDraft(changes) {
-    const draft = structuredClone(state.card);
+  function buildDraft(changes, baseCard = state.card) {
+    const draft = structuredClone(baseCard);
     const used = new Set();
     for (const change of changes) {
       const { target, text, title, before } = change;
@@ -2389,8 +2665,6 @@
     state.card = draft;
     t.changes = t.changes.filter(c => !changes.includes(c));
     state.validation = report;
-    state.clicheHits = [];
-    state.clicheScannedOnce = false;
     state.clicheUndoStack = [];
     markDirty();
     state.agentUndo = saved;
@@ -2674,6 +2948,13 @@
       const [badgeText, badgeCls] = proposalBadgeInfo(change);
       const headRight = el('div', '', 'cs-row');
       if (badgeText) headRight.append(el('span', badgeText, `cs-badge ${badgeCls}`));
+      const tStrHead = String(change.target || '');
+      if (card.kind !== 'worldbook' && (tStrHead === 'mvu_bundle' || tStrHead === 'add_regex' || tStrHead.startsWith('regex:'))) {
+        headRight.append(makeBtn('预览状态栏', () => {
+          state.previewIncludePending = true;
+          openTool('statusbar');
+        }, 'cs-btn cs-btn-sm'));
+      }
       headRight.append(discard);
       row.append(label, headRight);
       const action = change.local === 'description' ? '追加至主设定'
@@ -2821,8 +3102,10 @@
       if (!f) return;
       try {
         const staged = await uploadFileChunked(f);
+        if (state.card !== c) throw Error('工程已切换，已取消本次封面更新。');
         state.pendingAvatarPath = staged;
         await saveCurrentProject(true);
+        if (state.card !== c) return;
         renderAll();
         showNotice('封面图已更新并无损写入工程 assets/avatar.png。', 'ok');
       } catch (err) {
@@ -2951,7 +3234,7 @@
     const routeId = state.selectedGreetingIdx ? 'alt:' + state.selectedGreetingIdx : 'first_mes';
     const curMatLabel = state.thread.greeting === 'first_mes' ? '主开场白 #1' : '差分开场白 #' + (entryIndex(state.thread.greeting) + 1);
     const useOpening = makeBtn('用作当前开场', async () => {
-      state.thread.greeting = routeId;
+      selectOpening(state.thread, routeId);
       await storeThread();
       renderAgent();
       renderActivePanel();
@@ -3012,7 +3295,7 @@
           const t = state.thread;
           const delIdx = state.selectedGreetingIdx;
           const current = t.greeting === 'first_mes' ? 0 : entryIndex(t.greeting) + 1;
-          if (current === delIdx) t.greeting = 'first_mes';
+          if (current === delIdx) selectOpening(t, 'first_mes');
           if (current > delIdx) t.greeting = 'alt:' + (current - 1);
           if (t.routePresets && typeof t.routePresets === 'object') {
             const nextPresets = {};
@@ -3047,6 +3330,7 @@
   // TAB 3: 世界书与触发模拟 (Visual Lorebook + External Merge + Sandbox)
   // =========================================================================
   function openExternalWorldbookMergeModal() {
+    const card = state.card;
     const wbFileIn = el('input');
     wbFileIn.type = 'file';
     wbFileIn.accept = '.json';
@@ -3063,6 +3347,7 @@
           worldbook_data: wbData,
           preview_only: true
         });
+        if (state.card !== card) return;
         const entries = Array.isArray(preview.entries) ? preview.entries : [];
         if (!entries.length) {
           showNotice('该 JSON 文件中未识别出有效的世界书条目。', 'error');
@@ -3093,11 +3378,14 @@
             makeBtn('取消', close),
             makeBtn('合并已勾选词条', async () => {
               if (!selected.size) throw Error('请至少勾选一条世界书');
+              const revision = state.revision;
               const merged = await callSkill('merge_worldbook', {
-                card: state.card,
+                card,
                 worldbook_data: wbData,
                 selected_indices: [...selected]
               });
+              if (!foot.isConnected || state.card !== card) return;
+              if (revision !== state.revision) throw Error('合并期间原稿已改变，请重新合并。');
               state.card = merged.card;
               state.validation = merged.validation || state.validation;
               markDirty();
@@ -3152,8 +3440,9 @@
 
     // Regex scripts section
     const rxHead = el('div', '', 'cs-card-head');
-    rxHead.append(
-      el('h4', `局部正则脚本 (${rxList.length})`, 'cs-card-title'),
+    const rxActions = el('div', '', 'cs-row');
+    rxActions.append(
+      makeBtn('预览渲染效果', () => openTool('statusbar'), 'cs-btn cs-btn-sm cs-btn-primary'),
       makeBtn('+ 新增正则', () => {
         rxList.push(normalizeRegexDraft({ scriptName: `局部正则 ${rxList.length + 1}` }, rxList.length));
         state.extDrawerOpen = true;
@@ -3161,6 +3450,7 @@
         renderActivePanel();
       }, 'cs-btn cs-btn-sm')
     );
+    rxHead.append(el('h4', `局部正则脚本 (${rxList.length})`, 'cs-card-title'), rxActions);
     inner.append(rxHead);
 
     if (!rxList.length) {
@@ -3297,8 +3587,7 @@
       }, 'cs-btn cs-btn-sm'),
       makeBtn('导入外部世界书合并 (.json)', () => openExternalWorldbookMergeModal(), 'cs-btn cs-btn-sm'),
       makeBtn('单独导出世界书', async () => {
-        await saveCurrentProject(true);
-        const res = await callSkill('pack_worldbook', { source_dir: state.sourceDir });
+        const res = await callSkill('pack_worldbook', { source_dir: await saveCurrentProject(true) });
         showNotice(`世界书已独立导出至：${res.output_path}`, 'ok');
       }, 'cs-btn cs-btn-sm')
     );
@@ -3325,14 +3614,21 @@
     qIn.placeholder = '按标题、触发词或正文筛选…';
     qIn.style.maxWidth = '240px';
     qIn.value = state.loreQuery;
-    qIn.oninput = () => {
+    qIn.oninput = event => {
       state.loreQuery = qIn.value;
       const query = qIn.value.trim().toLowerCase();
       for (const item of listCol.querySelectorAll('.cs-lore-item')) {
         const entry = entries[item.dataset.index];
         item.hidden = ![entry.comment,...(entry.keys || []),...(entry.secondary_keys || []),entry.content].join(' ').toLowerCase().includes(query);
       }
-      empty.hidden = Boolean(listCol.querySelector('.cs-lore-item:not([hidden])'));
+      const active = listCol.querySelector('.cs-lore-item.is-active');
+      const next = active && !active.hidden ? active : listCol.querySelector('.cs-lore-item:not([hidden])');
+      empty.hidden = Boolean(next);
+      if (event && next === active) return;
+      active?.classList.remove('is-active');
+      next?.classList.add('is-active');
+      state.selectedLoreIdx = next ? Number(next.dataset.index) : -1;
+      renderSelectedLore();
     };
     filterRow.append(qIn);
     mainCard.append(filterRow);
@@ -3345,10 +3641,9 @@
       visibleIndices.push(idx);
     });
 
-    if (state.selectedLoreIdx >= entries.length) state.selectedLoreIdx = Math.max(0, entries.length - 1);
-
     const split = el('div', '', 'cs-lore-split');
     const listCol = el('div', '', 'cs-lore-list');
+    const detailCol = el('div');
     const empty = el('div', '当前筛选条件下无词条。', 'cs-card-sub');
     listCol.append(empty);
     for (const idx of visibleIndices) {
@@ -3377,11 +3672,13 @@
     }
     qIn.oninput();
 
-    const detailCol = el('div');
-    const selEntry = entries[state.selectedLoreIdx];
-    if (!selEntry) {
-      detailCol.append(el('div', '点击右上角「+ 新增常驻词条」「+ 新增绿灯词条」或导入外部世界书开始编辑。', 'cs-card-sub'));
-    } else {
+    function renderSelectedLore() {
+      detailCol.replaceChildren();
+      const selEntry = entries[state.selectedLoreIdx];
+      if (!selEntry) {
+        if (!entries.length) detailCol.append(el('div', '点击右上角「+ 新增常驻词条」「+ 新增绿灯词条」或导入外部世界书开始编辑。', 'cs-card-sub'));
+        return;
+      }
       const box = el('div', '', 'cs-drawer');
       box.style.marginTop = '0';
 
@@ -3553,13 +3850,13 @@
       simArea.rows = 3;
       simArea.value = state.simMessagesText;
       simArea.placeholder = '正向触发测试句（每行一句），例如：她推开旧修表铺的木门，问他怀表还修不修。';
-      simArea.oninput = () => { state.simMessagesText = simArea.value; };
+      simArea.oninput = () => { state.simMessagesText = simArea.value; invalidateSimulation(); };
 
       const negArea = el('textarea');
       negArea.rows = 2;
       negArea.value = state.simNegativeText;
       negArea.placeholder = '可选：日常防误触测试句（每行一句），例如：清晨我下楼买了豆浆，今天天气不错。';
-      negArea.oninput = () => { state.simNegativeText = negArea.value; };
+      negArea.oninput = () => { state.simNegativeText = negArea.value; invalidateSimulation(); };
 
       const simGrid = el('div', '', 'cs-grid-2');
       simGrid.style.marginTop = '10px';
@@ -3571,7 +3868,7 @@
       const simBar = el('div', '', 'cs-row');
       simBar.style.marginTop = '8px';
       simBar.append(
-        makeCheck('开启递归扫描模拟 (recursive_scanning)', state.simRecursive, v => { state.simRecursive = v; })[0],
+        makeCheck('开启递归扫描模拟 (recursive_scanning)', state.simRecursive, v => { state.simRecursive = v; invalidateSimulation(); })[0],
         makeBtn('运行触发模拟', async () => {
           const msgs = state.simMessagesText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
           const negMsgs = state.simNegativeText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
@@ -3588,12 +3885,15 @@
               simCardObj.lorebook_entries.push(structuredClone(entry));
             }
           }
-          state.simResult = await callSkill('simulate', {
+          const version = simulationVersion;
+          const result = await callSkill('simulate', {
             card: simCardObj,
             messages: msgs,
             ...(negMsgs.length ? { negative_messages: negMsgs } : {}),
             recursive: state.simRecursive
           });
+          if (!simCard.isConnected || version !== simulationVersion) return;
+          state.simResult = result;
           renderActivePanel();
         }, 'cs-btn cs-btn-sm cs-btn-primary')
       );
@@ -3650,12 +3950,13 @@
       return;
     }
     const currentCard = state.card;
+    const revision = state.revision;
     const res = await callSkill('scan_cliches', {
       card: state.card,
       categories: state.prefs.enabled_cliche_categories,
       custom_terms: state.prefs.custom_cliche_terms
     });
-    if (state.card !== currentCard) return;
+    if (state.card !== currentCard || revision !== state.revision) return;
     state.clicheHits = Array.isArray(res.hits) ? res.hits : [];
     state.clicheChecked = new Set(state.clicheHits.map(h => h.hit_id));
     state.clicheReplacements = new Map();
@@ -3689,14 +3990,8 @@
   }
 
   async function applySelectedClicheReplacements(hitsToApply, actionLabel = '批量替换') {
-    if (!state.card || !hitsToApply.length) return;
-    // Save snapshot onto undo stack BEFORE mutating any text
-    state.clicheUndoStack.push({
-      cardJson: JSON.stringify(state.card),
-      label: `${actionLabel} (${hitsToApply.length} 处)`
-    });
-
-    // Group by target (target_type + target_key) and sort by start offset DESCENDING so offsets never shift!
+    if (!state.clicheScannedOnce || !hitsToApply.length) return;
+    const changes = [];
     const grouped = new Map();
     for (const h of hitsToApply) {
       const gk = `${h.target_type}::${h.target_key}`;
@@ -3705,33 +4000,46 @@
     }
 
     let appliedCount = 0;
-    for (const [, groupHits] of grouped.entries()) {
-      groupHits.sort((a, b) => b.start - a.start);
-      const sample = groupHits[0];
-      let text = readTargetText(state.card, sample.target_type, sample.target_key);
-      let lastAppliedStart = Infinity;
+    for (const groupHits of grouped.values()) {
+      groupHits.sort((a, b) => a.start - b.start);
+      const type = groupHits[0].target_type;
+      const key = groupHits[0].target_key;
+      const before = readTargetText(state.card, type, key);
+      const points = Array.from(before); // Python scan offsets count Unicode code points.
+      const parts = [];
+      let cursor = 0;
       for (const h of groupHits) {
-        if (h.end > lastAppliedStart) continue; // guard overlapping span
-        if (text.slice(h.start, h.end) !== h.matched_text) continue;
-        const rep = state.clicheReplacements.has(h.hit_id)
-          ? state.clicheReplacements.get(h.hit_id)
-          : (h.suggested_replacement ?? '');
-        text = text.slice(0, h.start) + rep + text.slice(h.end);
-        lastAppliedStart = h.start;
+        if (h.start < cursor || points.slice(h.start, h.end).join('') !== h.matched_text) continue;
+        const rep = state.clicheReplacements.get(h.hit_id) ?? h.suggested_replacement ?? '';
+        parts.push(points.slice(cursor, h.start).join(''), rep);
+        cursor = h.end;
         appliedCount++;
       }
-      writeTargetText(state.card, sample.target_type, sample.target_key, text);
+      const after = parts.join('') + points.slice(cursor).join('');
+      if (after === before) continue;
+      changes.push({ type, key, before, after, entry: type === 'lorebook' ? state.card.lorebook_entries[key] : null });
+      writeTargetText(state.card, type, key, after);
     }
 
+    if (!changes.length) return showNotice('没有可应用的替换，请重新扫描。', 'info');
+    state.clicheUndoStack.push({ changes, structure: state.thread.structure, label: `${actionLabel} (${appliedCount} 处)` });
     markDirty();
     await runInteractiveClicheScan();
     showNotice(`已按您的设置替换 ${appliedCount} 处（尚未写盘前可随时撤回；满意后点击右上角「保存源码」落盘）。`, 'ok');
   }
 
   async function undoLastClicheReplacement() {
-    const snap = state.clicheUndoStack.pop();
-    if (!snap) return;
-    state.card = JSON.parse(snap.cardJson);
+    const snap = state.clicheUndoStack.at(-1);
+    for (const change of snap.changes) {
+      const greeting = change.type === 'alt_greeting' || change.key === 'first_mes';
+      if ((change.type === 'lorebook' && state.card.lorebook_entries[change.key] !== change.entry) ||
+          (greeting && state.thread.structure !== snap.structure) ||
+          readTargetText(state.card, change.type, change.key) !== change.after) {
+        throw Error('替换目标已被编辑或移动，未撤回本次替换，已保留后续修改。');
+      }
+    }
+    state.clicheUndoStack.pop();
+    for (const change of snap.changes) writeTargetText(state.card, change.type, change.key, change.before);
     markDirty();
     await runInteractiveClicheScan();
     showNotice(`已撤回：${snap.label}`, 'ok');
@@ -3779,7 +4087,7 @@
     ruleCard.append(makeField('自定义附加禁词库（自动持久化保存在本机）', customRow));
     panel.append(ruleCard);
 
-    if (!state.clicheScannedOnce) {
+    if (!state.clicheScannedOnce && !state.clicheUndoStack.length) {
       const hintCard = el('div', '', 'cs-card');
       hintCard.append(el('p', '点击上方「扫描全卡」即可列出当前角色卡中的所有八股命中项。', 'cs-card-sub'));
       panel.append(hintCard);
@@ -3792,7 +4100,7 @@
     batchBar.append(
       el('h3', state.clicheHits.length
         ? `扫描结果：共发现 ${state.clicheHits.length} 处疑似八股（已勾选 ${checkedHits.length} 处）`
-        : '扫描通过：未发现任何命中八股的词句！', 'cs-card-title')
+        : state.clicheScannedOnce ? '扫描通过：未发现任何命中八股的词句！' : '原稿已修改，请重新扫描。', 'cs-card-title')
     );
 
     const batchBtns = el('div', '', 'cs-row');
@@ -3871,12 +4179,1205 @@
     panel.append(resCard);
   }
 
+  // =========================================================================
+  // SillyTavern Regex & Sandboxed Statusbar Preview Engine
+  // =========================================================================
+  const ST_BLOCK_TAGS = new Set([
+    'details', 'div', 'table', 'section', 'article', 'aside', 'header', 'footer',
+    'nav', 'svg', 'figure', 'fieldset', 'blockquote', 'ul', 'ol', 'dl', 'pre', 'style'
+  ]);
+  const ST_ALLOWED_INLINE_TAGS = new Set([
+    'br', 'hr', 'span', 'b', 'i', 'em', 'strong', 'u', 's', 'del', 'ins', 'code',
+    'small', 'mark', 'sub', 'sup', 'q', 'a', 'img', 'font', 'center', 'summary', 'p', 'wbr'
+  ]);
+  const ST_RAW_DATA_TAGS = ['st_bar', 'UpdateVariable', 'update', 'json_patch', 'st_var_set', 'StatusPlaceHolderImpl'];
+  const DEFAULT_ST_BAR_REGEX = Object.freeze({
+    scriptName: '原生极简状态栏渲染',
+    findRegex: '/<st_bar>\\s*时间[：:]([^｜|\\n]+)[｜|]地点[：:]([^｜|\\n]+)[｜|]衣着\\/状态[：:]([^｜|\\n]+)[｜|]好感与心绪[：:]([^<\\n]+)<\\/st_bar>/g',
+    replaceString:
+      '<details class="st-card-bar" open style="margin-top:12px;padding:10px 14px;border-radius:8px;'
+      + 'border:1px solid rgba(128,128,128,0.28);background:rgba(128,128,128,0.08);font-size:0.88em;'
+      + 'line-height:1.55;box-sizing:border-box;max-width:100%;">'
+      + '<summary style="cursor:pointer;font-weight:600;opacity:0.88;user-select:none;">$1 · $2</summary>'
+      + '<div style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(128,128,128,0.18);display:grid;gap:4px;">'
+      + '<div><span style="opacity:0.68;">当前状态：</span>$3</div>'
+      + '<div><span style="opacity:0.68;">心绪变化：</span>$4</div>'
+      + '</div></details>',
+    placement: [2],
+    disabled: false,
+    markdownOnly: true,
+    promptOnly: false,
+    runOnEdit: true,
+    substituteRegex: 0,
+    trimStrings: []
+  });
+  const SAMPLE_ST_BAR_SNIPPET = '<st_bar>时间：初遇当晚 21:30｜地点：初始场景｜衣着/状态：常态｜好感与心绪：中立审视 (0)</st_bar>';
+
+  function escapeRegExpLiteral(str) {
+    return String(str ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function escapeHtmlText(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function flattenVarsObject(obj, prefix = '', out = {}) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+    for (const [rawKey, val] of Object.entries(obj)) {
+      const key = String(rawKey || '').trim();
+      if (!key || key.startsWith('_')) continue;
+      const fullKey = prefix ? `${prefix}.${key}` : key;
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        flattenVarsObject(val, fullKey, out);
+      } else if (Array.isArray(val)) {
+        const joined = val.map(v => (v && typeof v === 'object' ? JSON.stringify(v) : String(v ?? ''))).filter(Boolean).join('、');
+        out[fullKey] = joined;
+        if (prefix && !Object.prototype.hasOwnProperty.call(out, key)) out[key] = joined;
+      } else if (val !== undefined && val !== null) {
+        const strVal = String(val);
+        out[fullKey] = strVal;
+        if (prefix && !Object.prototype.hasOwnProperty.call(out, key)) out[key] = strVal;
+      }
+    }
+    return out;
+  }
+
+  function applyJsonPatchToVars(patchList, vars) {
+    if (!Array.isArray(patchList)) return;
+    for (const op of patchList) {
+      if (!op || typeof op !== 'object') continue;
+      const action = String(op.op || '').toLowerCase();
+      if (action !== 'replace' && action !== 'add') continue;
+      const rawPath = String(op.path || '').replace(/^\/+/, '');
+      if (!rawPath) continue;
+      const parts = rawPath.split('/').map(seg => seg.replace(/~1/g, '/').replace(/~0/g, '~')).filter(Boolean);
+      if (!parts.length) continue;
+      const fullKey = parts.join('.');
+      const leafKey = parts[parts.length - 1];
+      const valStr = Array.isArray(op.value)
+        ? op.value.map(v => (v && typeof v === 'object' ? JSON.stringify(v) : String(v ?? ''))).filter(Boolean).join('、')
+        : op.value && typeof op.value === 'object'
+          ? JSON.stringify(op.value)
+          : String(op.value ?? '');
+      vars[fullKey] = valStr;
+      if (parts.length > 1) vars[leafKey] = valStr;
+    }
+  }
+
+  function parseManualVarsText(text) {
+    const out = {};
+    const parts = String(text || '').split(/[\n,，;；]+/);
+    for (const raw of parts) {
+      const line = raw.trim();
+      if (!line) continue;
+      const m = line.match(/^([^=:：]+)[=:：]([\s\S]*)$/);
+      if (!m) continue;
+      const k = m[1].trim();
+      if (k) out[k] = m[2].trim();
+    }
+    return out;
+  }
+
+  function extractCardPreviewVars(card, thread, rawSampleText = '', manualOverrideText = '') {
+    const vars = {};
+    const entries = Array.isArray(card?.lorebook_entries) ? card.lorebook_entries : [];
+    for (const entry of entries) {
+      const content = String(entry?.content || '');
+      if (isMvuEntry(entry)) {
+        try {
+          const parsed = JSON.parse(content);
+          flattenVarsObject(parsed, '', vars);
+        } catch {
+          const initMatch = content.match(/<initvar\b[^>]*>([\s\S]*?)<\/initvar>/i);
+          if (initMatch) {
+            try { flattenVarsObject(JSON.parse(initMatch[1].trim()), '', vars); } catch {}
+          }
+        }
+      }
+      const setRe = /\{\{setvar::([^:}]+)::([^}]*)\}\}/gi;
+      let sm;
+      while ((sm = setRe.exec(content)) !== null) {
+        const k = sm[1].trim();
+        if (k && !Object.prototype.hasOwnProperty.call(vars, k)) vars[k] = sm[2].trim();
+      }
+    }
+    const playVarsMap = thread?.playVars && typeof thread.playVars === 'object' ? thread.playVars : null;
+    if (playVarsMap) {
+      const keys = Object.keys(playVarsMap);
+      const pv = thread?.scope && Object.prototype.hasOwnProperty.call(playVarsMap, thread.scope)
+        ? playVarsMap[thread.scope]
+        : keys.length ? playVarsMap[keys[keys.length - 1]] : null;
+      if (pv && typeof pv === 'object') flattenVarsObject(pv, '', vars);
+    }
+    const sample = String(rawSampleText || '');
+    const sampleSetRe = /\{\{setvar::([^:}]+)::([^}]*)\}\}/gi;
+    let ssm;
+    while ((ssm = sampleSetRe.exec(sample)) !== null) {
+      const k = ssm[1].trim();
+      if (k) vars[k] = ssm[2].trim();
+    }
+    const patchRe = /<update\b[^>]*>[\s\S]*?<json_patch\b[^>]*>([\s\S]*?)<\/json_patch>[\s\S]*?<\/update>/gi;
+    let pm;
+    while ((pm = patchRe.exec(sample)) !== null) {
+      try { applyJsonPatchToVars(JSON.parse(pm[1].trim()), vars); } catch {}
+    }
+    const autoKeys = Object.keys(vars);
+    const manual = parseManualVarsText(manualOverrideText);
+    for (const [k, v] of Object.entries(manual)) {
+      vars[k] = v;
+    }
+    return { vars, autoKeys };
+  }
+
+  function substitutePatternMacros(pattern, mode, macroCtx) {
+    const m = Number(mode) || 0;
+    if (m !== 1 && m !== 2) return pattern;
+    const charVal = String(macroCtx?.charName ?? '角色');
+    const userVal = String(macroCtx?.userName ?? '你');
+    const fmt = v => (m === 2 ? escapeRegExpLiteral(v) : v);
+    return pattern
+      .replace(/\{\{char\}\}|<BOT>/gi, () => fmt(charVal))
+      .replace(/\{\{user\}\}|<USER>/gi, () => fmt(userVal));
+  }
+
+  function compileStFindRegex(findRegexRaw, substituteMode = 0, macroCtx = { charName: '角色', userName: '你' }) {
+    const raw = String(findRegexRaw ?? '');
+    if (!raw.trim()) {
+      return { regex: null, empty: true, error: '', source: '', flags: '' };
+    }
+    const slashed = raw.match(/^\/([\s\S]+)\/([a-zA-Z]*)$/);
+    let body = '';
+    let rawFlags = '';
+    if (slashed) {
+      body = slashed[1];
+      rawFlags = slashed[2] || '';
+    } else {
+      body = raw;
+      rawFlags = 'g';
+    }
+    body = substitutePatternMacros(body, substituteMode, macroCtx);
+    const allowed = new Set(['d', 'g', 'i', 'm', 's', 'u', 'v', 'y']);
+    const picked = [];
+    for (const ch of rawFlags) {
+      if (allowed.has(ch) && !picked.includes(ch)) picked.push(ch);
+    }
+    if (picked.includes('u') && picked.includes('v')) {
+      picked.splice(picked.indexOf('v'), 1);
+    }
+    const flags = picked.join('');
+    try {
+      return { regex: new RegExp(body, flags), empty: false, error: '', source: body, flags };
+    } catch (err) {
+      return { regex: null, empty: false, error: String(err?.message || err), source: body, flags };
+    }
+  }
+
+  function applyTrimStrings(str, trimStrings) {
+    let out = String(str ?? '');
+    if (!Array.isArray(trimStrings) || !trimStrings.length) return out;
+    for (const rawTrim of trimStrings) {
+      const t = String(rawTrim ?? '');
+      if (t) out = out.split(t).join('');
+    }
+    return out;
+  }
+
+  function applyStReplacement(text, compiledRegex, replaceString, trimStrings) {
+    const rep = String(replaceString ?? '');
+    let matchCount = 0;
+    const output = String(text ?? '').replace(compiledRegex, (...args) => {
+      matchCount++;
+      const hasGroups = args.length >= 4
+        && typeof args[args.length - 1] === 'object'
+        && args[args.length - 1] !== null
+        && typeof args[args.length - 2] === 'string'
+        && typeof args[args.length - 3] === 'number';
+      const groups = hasGroups ? args[args.length - 1] : null;
+      const fullStr = hasGroups ? args[args.length - 2] : args[args.length - 1];
+      const offset = hasGroups ? args[args.length - 3] : args[args.length - 2];
+      const captures = args.slice(1, hasGroups ? -3 : -2);
+      const rawMatch = String(args[0] ?? '');
+      const trimmedMatch = applyTrimStrings(rawMatch, trimStrings);
+      const trimmedCaps = captures.map(c => (c === undefined ? '' : applyTrimStrings(c, trimStrings)));
+      let trimmedGroups = null;
+      if (groups) {
+        trimmedGroups = {};
+        for (const [gk, gv] of Object.entries(groups)) {
+          trimmedGroups[gk] = gv === undefined ? '' : applyTrimStrings(gv, trimStrings);
+        }
+      }
+      return rep.replace(/\{\{match\}\}|\$(\$|\&|`|\'|<([^>]+)>|(\d{1,2}))/gi, (tok, kind, groupName, digits) => {
+        if (kind === undefined) return trimmedMatch;
+        if (kind === '$') return '$';
+        if (kind === '&') return trimmedMatch;
+        if (kind === '`') return fullStr.slice(0, offset);
+        if (kind === "'") return fullStr.slice(offset + rawMatch.length);
+        if (groupName !== undefined) {
+          return trimmedGroups && Object.prototype.hasOwnProperty.call(trimmedGroups, groupName)
+            ? trimmedGroups[groupName]
+            : '';
+        }
+        if (digits !== undefined) {
+          const n = Number(digits);
+          if (n >= 1 && n <= trimmedCaps.length) return trimmedCaps[n - 1];
+          if (digits.length === 2) {
+            const first = Number(digits[0]);
+            if (first >= 1 && first <= trimmedCaps.length) return trimmedCaps[first - 1] + digits[1];
+          }
+          return '$' + digits;
+        }
+        return tok;
+      });
+    });
+    return { output, matchCount };
+  }
+
+  function expandStDisplayMacros(text, macroCtx) {
+    const charName = String(macroCtx?.charName ?? '角色');
+    const userName = String(macroCtx?.userName ?? '你');
+    const vars = macroCtx?.vars && typeof macroCtx.vars === 'object' ? macroCtx.vars : {};
+    return String(text ?? '')
+      .replace(/\{\{char\}\}|<BOT>/gi, () => charName)
+      .replace(/\{\{user\}\}|<USER>/gi, () => userName)
+      .replace(/\{\{getvar::([^}]+)\}\}/gi, (m, rawKey) => {
+        const key = String(rawKey || '').trim();
+        return Object.prototype.hasOwnProperty.call(vars, key) ? String(vars[key]) : m;
+      });
+  }
+
+  function buildMvuPlaceholderFallbackHtml(vars) {
+    const entries = Object.entries(vars || {});
+    const rowsHtml = entries.length
+      ? entries.slice(0, 24).map(([k, v]) => (
+        `<div style="display:flex;justify-content:space-between;gap:12px;padding:3px 0;border-bottom:1px dashed rgba(128,128,128,0.18);">`
+        + `<span style="opacity:0.72;">${escapeHtmlText(k)}</span>`
+        + `<span style="font-weight:600;text-align:right;overflow-wrap:anywhere;">${escapeHtmlText(v)}</span>`
+        + '</div>'
+      )).join('')
+      : '<div style="opacity:0.72;">暂未检测到 [InitVar] 或覆盖变量，可在上方输入框填写变量键值模拟预览。</div>';
+    return '<details class="st-mvu-sim-panel" open style="margin-top:12px;padding:10px 14px;border-radius:8px;'
+      + 'border:1px solid rgba(91,131,255,0.38);background:rgba(91,131,255,0.08);font-size:0.86em;'
+      + 'line-height:1.5;box-sizing:border-box;max-width:100%;">'
+      + '<summary style="cursor:pointer;font-weight:650;user-select:none;">MVU 状态面板占位预览（由工坊变量模拟器生成）</summary>'
+      + `<div style="margin-top:6px;">${rowsHtml}</div></details>`;
+  }
+
+  function detectResidualDataTags(text) {
+    const scrubbed = String(text ?? '')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+      .replace(/```[\s\S]*?```/g, '');
+    const found = [];
+    for (const tag of ST_RAW_DATA_TAGS) {
+      const re = new RegExp(`<${tag}(?:[\\s>/]|$)`, 'i');
+      if (re.test(scrubbed)) found.push(tag);
+    }
+    return found;
+  }
+
+  function runStRegexPipeline(rawText, regexScripts, options = {}) {
+    const placement = Number(options.placement) || 2;
+    const macroCtx = {
+      charName: String(options.charName || '角色'),
+      userName: String(options.userName || '你'),
+      vars: options.vars && typeof options.vars === 'object' ? options.vars : {}
+    };
+    const simulateMvuPlaceholder = options.simulateMvuPlaceholder !== false;
+    const scripts = Array.isArray(regexScripts) ? regexScripts : [];
+    let displayText = String(rawText ?? '');
+    let promptText = String(rawText ?? '');
+    const traces = [];
+
+    scripts.forEach((rawRx, index) => {
+      const rx = normalizeRegexDraft(rawRx, index);
+      const placements = Array.isArray(rx.placement) && rx.placement.length ? rx.placement : [2];
+      const placementMatched = placements.includes(placement);
+      const persistentWarning = !rx.markdownOnly && !rx.promptOnly;
+      const appliesToDisplay = !rx.disabled && placementMatched && (rx.markdownOnly !== false || !rx.promptOnly);
+      const appliesToPrompt = !rx.disabled && placementMatched && (Boolean(rx.promptOnly) || persistentWarning);
+      const compiled = compileStFindRegex(rx.findRegex, rx.substituteRegex, macroCtx);
+
+      let displayHits = 0;
+      let promptHits = 0;
+      if (compiled.regex && !compiled.error) {
+        if (appliesToDisplay) {
+          const res = applyStReplacement(displayText, compiled.regex, rx.replaceString, rx.trimStrings);
+          displayText = res.output;
+          displayHits = res.matchCount;
+        }
+        if (appliesToPrompt) {
+          const resP = applyStReplacement(promptText, compiled.regex, rx.replaceString, rx.trimStrings);
+          promptText = resP.output;
+          promptHits = resP.matchCount;
+        }
+      }
+      traces.push({
+        index,
+        id: rx.id,
+        scriptName: rx.scriptName,
+        disabled: rx.disabled,
+        placementMatched,
+        markdownOnly: rx.markdownOnly,
+        promptOnly: rx.promptOnly,
+        appliesToDisplay,
+        appliesToPrompt,
+        persistentWarning,
+        empty: compiled.empty,
+        error: compiled.error,
+        displayHits,
+        promptHits,
+        findRegex: rx.findRegex,
+        origin: rawRx?.__previewOrigin || 'live',
+        liveIdx: typeof rawRx?.__liveIdx === 'number' ? rawRx.__liveIdx : index
+      });
+    });
+
+    displayText = expandStDisplayMacros(displayText, macroCtx);
+    promptText = expandStDisplayMacros(promptText, macroCtx);
+
+    let mvuFallbackUsed = false;
+    if (simulateMvuPlaceholder && /<StatusPlaceHolderImpl\s*\/?>/i.test(displayText)) {
+      const panelHtml = buildMvuPlaceholderFallbackHtml(macroCtx.vars);
+      displayText = displayText.replace(/<StatusPlaceHolderImpl\s*\/?>/gi, () => panelHtml);
+      mvuFallbackUsed = true;
+    }
+
+    const unstrippedTags = detectResidualDataTags(displayText);
+    return { displayText, promptText, traces, mvuFallbackUsed, unstrippedTags };
+  }
+
+  function findBalancedHtmlBlockEnd(text, startIdx, tagName) {
+    const tagRe = new RegExp(`<(\\/?)${tagName}(?:\\s[^>]*)?>`, 'gi');
+    tagRe.lastIndex = startIdx;
+    let depth = 0;
+    let m;
+    while ((m = tagRe.exec(text)) !== null) {
+      const fullTag = m[0];
+      const isClose = m[1] === '/';
+      const isSelfClose = !isClose && /\/\s*>$/.test(fullTag);
+      if (isSelfClose) {
+        if (depth === 0) return tagRe.lastIndex;
+        continue;
+      }
+      if (isClose) {
+        depth--;
+        if (depth <= 0) return tagRe.lastIndex;
+      } else {
+        depth++;
+      }
+    }
+    return -1;
+  }
+
+  function formatInlineProse(segment) {
+    const tokens = [];
+    const stash = html => {
+      const idx = tokens.length;
+      tokens.push(html);
+      return `\x00ST_INL_${idx}\x00`;
+    };
+    let s = String(segment ?? '');
+    // Preserve allowed inline HTML tags and placeholders verbatim; escape unknown raw tags so broken tags stay visible.
+    s = s.replace(/\x00ST_BLK_\d+\x00/g, m => stash(m));
+    s = s.replace(/`([^`\n]+)`/g, (_, code) => stash(`<code>${escapeHtmlText(code)}</code>`));
+    s = s.replace(/<\/?([a-zA-Z][\w-]*)(?:\s[^>]*)?\/?>/g, (full, tag) => {
+      if (ST_ALLOWED_INLINE_TAGS.has(String(tag).toLowerCase())) {
+        return stash(full.replace(/<\/(script)/gi, '<\\/$1'));
+      }
+      return escapeHtmlText(full);
+    });
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, (_, inner) => `<strong>${inner}</strong>`);
+    s = s.replace(/\*([^*\n]+)\*/g, (_, inner) => `<em class="st-action">${inner}</em>`);
+    s = s.replace(/“([^”\n]+)”/g, (_, inner) => `<span class="st-quote">“${inner}”</span>`);
+    s = s.replace(/「([^」\n]+)」/g, (_, inner) => `<span class="st-quote">「${inner}」</span>`);
+    s = s.replace(/\x00ST_INL_(\d+)\x00/g, (_, i) => tokens[Number(i)] ?? '');
+    return s;
+  }
+
+  function formatStDisplayHtml(postRegexText) {
+    const blocks = [];
+    const stashBlock = html => {
+      const idx = blocks.length;
+      blocks.push(String(html).replace(/<\/(script)/gi, '<\\/$1'));
+      return `\x00ST_BLK_${idx}\x00`;
+    };
+
+    let src = String(postRegexText ?? '').replace(/\r\n/g, '\n');
+
+    // 1. Protect <style> blocks verbatim
+    src = src.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, m => stashBlock(m));
+
+    // 2. Protect fenced Markdown code blocks
+    src = src.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+      const cls = lang ? ` class="lang-${escapeHtmlText(lang)}"` : '';
+      return stashBlock(`<pre class="st-code-block"><code${cls}>${escapeHtmlText(code)}</code></pre>`);
+    });
+
+    // 3. Protect balanced multi-line/top-level HTML block elements
+    let scanned = '';
+    let pos = 0;
+    const openBlockRe = /<([a-zA-Z][\w-]*)(?:\s[^>]*)?\/?>/g;
+    while (pos < src.length) {
+      openBlockRe.lastIndex = pos;
+      const m = openBlockRe.exec(src);
+      if (!m) {
+        scanned += src.slice(pos);
+        break;
+      }
+      const tagName = String(m[1]).toLowerCase();
+      if (!ST_BLOCK_TAGS.has(tagName) || m[0].startsWith('</')) {
+        scanned += src.slice(pos, m.index + m[0].length);
+        pos = m.index + m[0].length;
+        continue;
+      }
+      scanned += src.slice(pos, m.index);
+      const endIdx = findBalancedHtmlBlockEnd(src, m.index, tagName);
+      if (endIdx > m.index) {
+        scanned += stashBlock(src.slice(m.index, endIdx));
+        pos = endIdx;
+      } else {
+        scanned += m[0];
+        pos = m.index + m[0].length;
+      }
+    }
+
+    // 4. Format remaining narrative prose paragraphs while keeping protected blocks intact
+    const paragraphs = scanned.split(/\n{2,}/);
+    const renderedParts = [];
+    for (const rawPara of paragraphs) {
+      const trimmed = rawPara.trim();
+      if (!trimmed) continue;
+      if (/^(?:\x00ST_BLK_\d+\x00\s*)+$/.test(trimmed)) {
+        renderedParts.push(trimmed);
+        continue;
+      }
+      const heading = trimmed.match(/^(#{1,4})\s+(.+)$/);
+      if (heading && !trimmed.includes('\n')) {
+        const lvl = heading[1].length;
+        renderedParts.push(`<h${lvl} class="st-md-h">${formatInlineProse(heading[2])}</h${lvl}>`);
+        continue;
+      }
+      if (/^(?:---|\*\*\*|___)$/.test(trimmed)) {
+        renderedParts.push('<hr class="st-md-hr">');
+        continue;
+      }
+      const lines = trimmed.split('\n');
+      if (lines.every(ln => /^\s*>\s?/.test(ln))) {
+        const inner = lines.map(ln => formatInlineProse(ln.replace(/^\s*>\s?/, ''))).join('<br>');
+        renderedParts.push(`<blockquote class="st-md-bq">${inner}</blockquote>`);
+        continue;
+      }
+      // Keep standalone block placeholder lines out of <p> tags
+      const hasBlockPlaceholder = /\x00ST_BLK_\d+\x00/.test(trimmed);
+      if (hasBlockPlaceholder) {
+        const chunks = trimmed.split(/(\x00ST_BLK_\d+\x00)/);
+        const mixed = [];
+        for (const ch of chunks) {
+          const ct = ch.trim();
+          if (!ct) continue;
+          if (/^\x00ST_BLK_\d+\x00$/.test(ct)) {
+            mixed.push(ct);
+          } else {
+            const pLines = ct.split('\n').map(formatInlineProse).join('<br>');
+            mixed.push(`<p>${pLines}</p>`);
+          }
+        }
+        renderedParts.push(mixed.join('\n'));
+      } else {
+        renderedParts.push(`<p>${lines.map(formatInlineProse).join('<br>')}</p>`);
+      }
+    }
+
+    let html = renderedParts.join('\n');
+    for (let pass = 0; pass < 4 && /\x00ST_BLK_\d+\x00/.test(html); pass++) {
+      html = html.replace(/\x00ST_BLK_(\d+)\x00/g, (_, i) => blocks[Number(i)] ?? '');
+    }
+    return html;
+  }
+
+  function resolvePreviewTheme(mode) {
+    if (mode === 'dark' || mode === 'light') return mode;
+    if (state.theme === 'dark' || state.theme === 'light') return state.theme;
+    if (globalThis.matchMedia?.('(prefers-color-scheme: light)')?.matches) return 'light';
+    return 'dark';
+  }
+
+  function buildPreviewSrcdoc(formattedBodyHtml, opts = {}) {
+    const theme = opts.theme === 'light' ? 'light' : 'dark';
+    const placement = Number(opts.placement) === 1 ? 1 : 2;
+    const speaker = escapeHtmlText(placement === 1 ? (opts.userName || '你') : (opts.charName || '角色'));
+    const roleLabel = placement === 1 ? '用户输入预览' : 'AI 回复预览';
+    const initial = escapeHtmlText((placement === 1 ? (opts.userName || '你') : (opts.charName || '角')).trim().slice(0, 1) || '角');
+    const safeAvatar = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(String(opts.avatarDataUrl || ''))
+      ? `<img class="st-avatar" src="${escapeHtmlText(opts.avatarDataUrl)}" alt="${speaker}">`
+      : `<div class="st-avatar st-avatar-fallback" aria-hidden="true">${initial}</div>`;
+
+    return `<!doctype html>
+<html lang="zh-CN" data-st-theme="${theme}">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
+<style>
+  :root[data-st-theme="dark"] {
+    color-scheme: dark;
+    --st-bg: #141720;
+    --st-mes-bg: #1f2330;
+    --st-border: rgba(255, 255, 255, 0.1);
+    --st-text: #e7ebf3;
+    --st-muted: #98a3b9;
+    --st-action: #a5b0c7;
+    --st-quote: #e3c08d;
+    --st-code-bg: rgba(0, 0, 0, 0.34);
+    --st-avatar-bg: #314474;
+  }
+  :root[data-st-theme="light"] {
+    color-scheme: light;
+    --st-bg: #f1f4f9;
+    --st-mes-bg: #ffffff;
+    --st-border: rgba(15, 23, 42, 0.12);
+    --st-text: #1c212c;
+    --st-muted: #5c677d;
+    --st-action: #58637a;
+    --st-quote: #8f5308;
+    --st-code-bg: #f3f5f8;
+    --st-avatar-bg: #2f5bea;
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--st-bg);
+    color: var(--st-text);
+    font-family: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.65;
+  }
+  body { padding: 14px; }
+  .mes {
+    background: var(--st-mes-bg);
+    border: 1px solid var(--st-border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .mes_head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--st-border);
+  }
+  .st-avatar {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    object-fit: cover;
+    flex-shrink: 0;
+    border: 1px solid var(--st-border);
+  }
+  .st-avatar-fallback {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--st-avatar-bg);
+    color: #fff;
+    font-weight: 700;
+    font-size: 14px;
+  }
+  .mes_name { font-weight: 700; font-size: 14px; color: var(--st-text); }
+  .mes_meta { font-size: 11.5px; color: var(--st-muted); }
+  .mes_text { max-width: 100%; overflow-wrap: anywhere; }
+  .mes_text > p { margin: 0 0 0.75em; }
+  .mes_text > p:last-child { margin-bottom: 0; }
+  .mes_text em.st-action { color: var(--st-action); font-style: italic; }
+  .mes_text .st-quote { color: var(--st-quote); }
+  .mes_text .st-md-h { margin: 0.7em 0 0.4em; line-height: 1.35; }
+  .mes_text .st-md-hr { border: 0; border-top: 1px solid var(--st-border); margin: 12px 0; }
+  .mes_text .st-md-bq { margin: 8px 0; padding: 6px 12px; border-left: 3px solid var(--st-muted); color: var(--st-muted); background: rgba(128, 128, 128, 0.06); }
+  .mes_text code { font-family: "Cascadia Mono", Consolas, ui-monospace, monospace; font-size: 0.9em; background: var(--st-code-bg); padding: 1px 5px; border-radius: 4px; }
+  .mes_text pre.st-code-block { background: var(--st-code-bg); padding: 10px 12px; border-radius: 8px; overflow-x: auto; border: 1px solid var(--st-border); }
+  .mes_text pre.st-code-block code { background: transparent; padding: 0; }
+  .mes_text table { max-width: 100%; border-collapse: collapse; }
+  .mes_text th, .mes_text td { border: 1px solid var(--st-border); padding: 5px 8px; }
+  .mes_text img { max-width: 100%; height: auto; }
+  .mes_text details { max-width: 100%; }
+  .mes_text summary { cursor: pointer; }
+</style>
+</head>
+<body>
+  <article class="mes">
+    <header class="mes_head">
+      ${safeAvatar}
+      <div>
+        <div class="mes_name">${speaker}</div>
+        <div class="mes_meta">${roleLabel} · SillyTavern 沙箱渲染</div>
+      </div>
+    </header>
+    <div class="mes_text">${formattedBodyHtml || '<p style="opacity:0.65;">当前预览文本为空。</p>'}</div>
+  </article>
+</body>
+</html>`;
+  }
+
+  globalThis.GeminiOfficeCardStudioPreview = Object.freeze({
+    compileStFindRegex,
+    extractCardPreviewVars,
+    runStRegexPipeline,
+    formatStDisplayHtml,
+    buildPreviewSrcdoc
+  });
+
+  // =========================================================================
+  // Statusbar & Regex Live Preview Tab
+  // =========================================================================
+  let previewDebounceTimer = 0;
+
+  function isPreviewRelevantProposal(change) {
+    const t = String(change?.target || '');
+    return t === 'add_regex' || t.startsWith('regex:') || t === 'mvu_bundle'
+      || t === 'first_mes' || t.startsWith('alt:') || t === 'add_greeting'
+      || t === 'add_lore' || t === 'add_blue' || t === 'add_green' || t.startsWith('lore:');
+  }
+
+  function computePreviewEffectiveCard() {
+    const base = state.card;
+    const changes = Array.isArray(state.thread?.changes) ? state.thread.changes : [];
+    const selectedPending = changes.filter(c => c && c.selected && isPreviewRelevantProposal(c));
+    if (!state.previewIncludePending || !selectedPending.length) {
+      return {
+        effectiveCard: base,
+        overlayActive: false,
+        pendingCount: selectedPending.length,
+        appliedCount: 0,
+        skippedCount: 0
+      };
+    }
+    const baseMarked = structuredClone(base);
+    if (Array.isArray(baseMarked.regex_scripts)) {
+      baseMarked.regex_scripts.forEach((rx, i) => {
+        if (rx && typeof rx === 'object') {
+          rx.__previewOrigin = 'live';
+          rx.__liveIdx = i;
+        }
+      });
+    }
+    let effective = baseMarked;
+    let appliedCount = 0;
+    let skippedCount = 0;
+    try {
+      const candidate = buildDraft(selectedPending, baseMarked);
+      effective = candidate;
+      appliedCount = selectedPending.length;
+    } catch {
+      let cur = baseMarked;
+      for (const ch of selectedPending) {
+        try {
+          cur = buildDraft([ch], cur);
+          appliedCount++;
+        } catch {
+          skippedCount++;
+        }
+      }
+      effective = cur;
+    }
+    if (Array.isArray(effective.regex_scripts)) {
+      effective.regex_scripts.forEach(rx => {
+        if (rx && typeof rx === 'object' && rx.__previewOrigin !== 'live') {
+          rx.__previewOrigin = 'pending';
+          rx.__liveIdx = -1;
+        }
+      });
+    }
+    return {
+      effectiveCard: effective,
+      overlayActive: appliedCount > 0,
+      pendingCount: selectedPending.length,
+      appliedCount,
+      skippedCount
+    };
+  }
+
+  function latestPlayAssistantReply(thread = state.thread) {
+    const chat = Array.isArray(thread?.chat) ? thread.chat : [];
+    for (let i = chat.length - 1; i >= 0; i--) {
+      if (chat[i]?.mode === 'play' && chat[i]?.role === 'assistant') return String(chat[i].content || '');
+    }
+    return '';
+  }
+
+  function resolvePreviewRawText(effectiveCard) {
+    const src = state.previewSource || 'first_mes';
+    if (src === 'custom') return String(state.previewCustomText || '');
+    if (src === 'play_last') {
+      const reply = latestPlayAssistantReply();
+      if (reply) return reply;
+    }
+    if (src.startsWith('alt:')) {
+      const idx = Math.max(0, (Number(src.slice(4)) || 1) - 1);
+      const alt = Array.isArray(effectiveCard?.alternate_greetings) ? effectiveCard.alternate_greetings[idx] : '';
+      if (typeof alt === 'string') return alt;
+    }
+    return String(effectiveCard?.first_mes || '');
+  }
+
+  function inferSampleSnippetForCard(card) {
+    const rxList = Array.isArray(card?.regex_scripts) ? card.regex_scripts : [];
+    const joined = rxList.map(r => String(r?.findRegex || '')).join('\n');
+    if (/StatusPlaceHolderImpl/i.test(joined)) return '<StatusPlaceHolderImpl/>';
+    if (/<st_bar/i.test(joined)) return SAMPLE_ST_BAR_SNIPPET;
+    if (/<UpdateVariable/i.test(joined)) return '<UpdateVariable>\n  好感度: +2\n</UpdateVariable>';
+    if (/<st_var_set/i.test(joined)) return '<st_var_set>{{setvar::好感度::25}}</st_var_set>';
+    return SAMPLE_ST_BAR_SNIPPET;
+  }
+
+  function jumpToRegexEditor() {
+    state.extDrawerOpen = true;
+    openTool('lorebook');
+    requestAnimationFrame(() => {
+      const elNode = document.querySelector('#cs-panel .cs-ext-panel');
+      if (elNode?.scrollIntoView) elNode.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }
+
+  function renderStatusbarPreviewTab(panel) {
+    if (!state.card) {
+      renderEmptyPrompt(panel);
+      return;
+    }
+    const card = state.card;
+    const playReply = latestPlayAssistantReply();
+    const altList = Array.isArray(card.alternate_greetings) ? card.alternate_greetings : [];
+    if (state.previewSource === 'play_last' && !playReply) state.previewSource = 'first_mes';
+    if (state.previewSource.startsWith('alt:')) {
+      const altIdx = (Number(state.previewSource.slice(4)) || 1) - 1;
+      if (altIdx < 0 || altIdx >= altList.length) state.previewSource = 'first_mes';
+    }
+
+    const hitBadgeSlot = el('span', '分析中…', 'cs-badge');
+    const diagnosticBannerSlot = el('div');
+    const iframe = el('iframe', '', 'cs-preview-iframe');
+    iframe.setAttribute('sandbox', '');
+    iframe.setAttribute('referrerpolicy', 'no-referrer');
+    iframe.setAttribute('title', '状态栏与正则渲染预览');
+    const stageWrap = el('div', '', 'cs-preview-stage-wrap' + (state.previewViewport === 'mobile' ? ' is-mobile' : ''));
+    stageWrap.append(iframe);
+    const traceListHost = el('div', '', 'cs-regex-trace-list');
+    const htmlSourcePre = el('pre', '', 'cs-vars-pre');
+    const promptSourcePre = el('pre', '', 'cs-vars-pre');
+    const varsHintEl = el('div', '', 'cs-field-hint');
+    const customBoxWrap = el('div', '', 'cs-preview-custom-wrap');
+    customBoxWrap.hidden = state.previewSource !== 'custom';
+    const customArea = el('textarea');
+    customArea.rows = 5;
+    customArea.className = 'cs-mono';
+    customArea.value = state.previewCustomText || '';
+    customArea.placeholder = '在此输入或粘贴测试回复文本（支持 <st_bar>…</st_bar>、<StatusPlaceHolderImpl/>、<update> 等标签）';
+
+    let lastTraceKey = '';
+
+    const refreshPreviewOutput = (forceRebuildTraces = false) => {
+      const { effectiveCard, overlayActive, pendingCount, appliedCount, skippedCount } = computePreviewEffectiveCard();
+      const rawText = resolvePreviewRawText(effectiveCard);
+      const { vars, autoKeys } = extractCardPreviewVars(effectiveCard, state.thread, rawText, state.previewVarsText);
+      const rxList = Array.isArray(effectiveCard?.regex_scripts) ? effectiveCard.regex_scripts : [];
+      const pipe = runStRegexPipeline(rawText, rxList, {
+        placement: state.previewPlacement,
+        charName: effectiveCard?.name || '角色',
+        userName: state.previewUserName || '你',
+        vars,
+        simulateMvuPlaceholder: true
+      });
+      const bodyHtml = formatStDisplayHtml(pipe.displayText);
+      const resolvedTheme = resolvePreviewTheme(state.previewTheme);
+      iframe.srcdoc = buildPreviewSrcdoc(bodyHtml, {
+        theme: resolvedTheme,
+        charName: effectiveCard?.name || '角色',
+        userName: state.previewUserName || '你',
+        placement: state.previewPlacement,
+        avatarDataUrl: state.avatarPreview || ''
+      });
+      stageWrap.className = 'cs-preview-stage-wrap' + (state.previewViewport === 'mobile' ? ' is-mobile' : '');
+
+      const totalDisplayHits = pipe.traces.reduce((acc, tr) => acc + tr.displayHits, 0);
+      const errCount = pipe.traces.filter(tr => tr.error).length;
+      if (errCount > 0) {
+        hitBadgeSlot.textContent = `语法错误 ${errCount} · 命中 ${totalDisplayHits} 次`;
+        hitBadgeSlot.className = 'cs-badge cs-badge-amber';
+      } else if (totalDisplayHits > 0 || pipe.mvuFallbackUsed) {
+        const extra = overlayActive ? ` · 含待审 ${appliedCount}` : '';
+        hitBadgeSlot.textContent = `正则 ${rxList.length} 条 · 命中 ${totalDisplayHits} 次${pipe.mvuFallbackUsed ? ' · MVU 占位' : ''}${extra}`;
+        hitBadgeSlot.className = 'cs-badge cs-badge-green';
+      } else {
+        hitBadgeSlot.textContent = `正则 ${rxList.length} 条 · 未命中`;
+        hitBadgeSlot.className = 'cs-badge';
+      }
+
+      varsHintEl.textContent = autoKeys.length
+        ? `已自动识别变量键：${autoKeys.slice(0, 8).join('、')}${autoKeys.length > 8 ? ` 等 ${autoKeys.length} 项` : ''}`
+        : '格式：好感度=25, 地点=二楼阁楼（留空自动读取 [InitVar] 与试演变量）';
+
+      // Diagnostic banner
+      diagnosticBannerSlot.replaceChildren();
+      if (overlayActive && skippedCount > 0) {
+        const note = el('div', '', 'cs-preview-banner is-warn');
+        note.append(el('span', `已叠加 ${appliedCount}/${pendingCount} 项待审提案；有 ${skippedCount} 项因上下文已变未能预览。`));
+        diagnosticBannerSlot.append(note);
+      }
+      if (!rxList.length) {
+        const emptyBar = el('div', '', 'cs-preview-banner');
+        emptyBar.append(el('span', '当前角色卡暂无局部正则脚本，因此仅展示基础 Markdown 气泡排版。'));
+        const btns = el('div', '', 'cs-row');
+        btns.append(
+          makeBtn('插入默认 <st_bar> 折叠状态栏正则', () => {
+            if (!Array.isArray(state.card.regex_scripts)) state.card.regex_scripts = [];
+            state.card.regex_scripts.push(normalizeRegexDraft({ ...DEFAULT_ST_BAR_REGEX }, state.card.regex_scripts.length));
+            markDirty();
+            if (!/<st_bar/i.test(resolvePreviewRawText(state.card))) {
+              const baseText = resolvePreviewRawText(state.card).trim();
+              state.previewCustomText = baseText ? `${baseText}\n\n${SAMPLE_ST_BAR_SNIPPET}` : SAMPLE_ST_BAR_SNIPPET;
+              state.previewSource = 'custom';
+              customArea.value = state.previewCustomText;
+              customBoxWrap.hidden = false;
+              if (sourceSel) sourceSel.value = 'custom';
+            }
+            refreshPreviewOutput(true);
+            showNotice('已添加默认 <st_bar> 折叠状态栏正则（请记得保存工程）。', 'ok');
+          }, 'cs-btn cs-btn-sm cs-btn-primary'),
+          makeBtn('让 Agent 定制状态栏套件', () => {
+            if (!state.thread) return;
+            state.thread.mode = 'edit';
+            state.thread.draft = '请先查阅 mvu-frontend-regex 规范，结合本卡设定设计轻量折叠状态栏或 MVU 变量套件，用 mvu_bundle 一次性提交。';
+            scheduleThreadSave(state.thread);
+            renderAgent();
+            stepView('agent');
+            const area = document.getElementById('cs-composer');
+            if (area) area.focus();
+          }, 'cs-btn cs-btn-sm')
+        );
+        emptyBar.append(btns);
+        diagnosticBannerSlot.append(emptyBar);
+      } else if (totalDisplayHits === 0 && !pipe.mvuFallbackUsed && state.previewSource !== 'custom') {
+        const missBar = el('div', '', 'cs-preview-banner');
+        const snippet = inferSampleSnippetForCard(effectiveCard);
+        missBar.append(
+          el('span', '当前选中的文本未命中任何显示层正则。若开场白暂未包含状态栏标签，可一键填入示例文本预览效果。'),
+          makeBtn('用自定义文本附带示例标签测试', () => {
+            const baseText = resolvePreviewRawText(effectiveCard).trim();
+            state.previewCustomText = baseText ? `${baseText}\n\n${snippet}` : snippet;
+            state.previewSource = 'custom';
+            customArea.value = state.previewCustomText;
+            customBoxWrap.hidden = false;
+            if (sourceSel) sourceSel.value = 'custom';
+            refreshPreviewOutput(true);
+          }, 'cs-btn cs-btn-sm cs-btn-primary')
+        );
+        diagnosticBannerSlot.append(missBar);
+      }
+      if (pipe.unstrippedTags.length) {
+        const warnBar = el('div', '', 'cs-preview-banner is-warn');
+        warnBar.append(el('span', `提示：显示层仍残留未转换的原始标签：${pipe.unstrippedTags.map(t => `<${t}>`).join('、')}。请检查下方正则规则或 findRegex 表达式。`));
+        diagnosticBannerSlot.append(warnBar);
+      }
+
+      // Source & prompt inspector
+      htmlSourcePre.textContent = bodyHtml;
+      promptSourcePre.textContent = pipe.promptText;
+
+      // Avoid rebuilding trace DOM while user is typing in an inline regex editor
+      const traceKey = JSON.stringify([
+        overlayActive,
+        state.previewEditingRegexIdx,
+        pipe.traces.map(tr => [tr.id, tr.scriptName, tr.disabled, tr.appliesToDisplay, tr.appliesToPrompt, tr.error, tr.origin, tr.liveIdx])
+      ]);
+      if (forceRebuildTraces || traceKey !== lastTraceKey) {
+        lastTraceKey = traceKey;
+        traceListHost.replaceChildren();
+        if (!pipe.traces.length) {
+          traceListHost.append(el('div', '暂无局部正则脚本。', 'cs-card-sub'));
+          return;
+        }
+        for (const tr of pipe.traces) {
+          const item = el('div', '', 'cs-regex-trace-item');
+          item.dataset.traceIdx = String(tr.index);
+          const head = el('div', '', 'cs-regex-trace-head');
+          const left = el('div', '', 'cs-row');
+          const liveRx = !overlayActive && Array.isArray(state.card.regex_scripts) && tr.liveIdx >= 0
+            ? state.card.regex_scripts[tr.liveIdx]
+            : null;
+          if (liveRx) {
+            const [chkWrap] = makeCheck(`#${tr.index + 1} ${tr.scriptName}`, !liveRx.disabled, v => {
+              liveRx.disabled = !v;
+              markDirty();
+              refreshPreviewOutput(true);
+            });
+            left.append(chkWrap);
+          } else {
+            left.append(el('strong', `#${tr.index + 1} ${tr.scriptName}`));
+          }
+          if (tr.origin === 'pending') left.append(el('span', '待审预览', 'cs-badge cs-badge-blue'));
+          if (tr.persistentWarning) left.append(el('span', '持久改写: 未勾 markdownOnly', 'cs-badge cs-badge-amber'));
+
+          const right = el('div', '', 'cs-row');
+          const statusBadge = el('span', '', 'cs-badge');
+          statusBadge.dataset.role = 'trace-status';
+          right.append(statusBadge);
+          if (liveRx) {
+            const isEditing = state.previewEditingRegexIdx === tr.liveIdx;
+            right.append(makeBtn(isEditing ? '收起调参' : '快速调参', () => {
+              state.previewEditingRegexIdx = isEditing ? -1 : tr.liveIdx;
+              refreshPreviewOutput(true);
+            }, 'cs-btn cs-btn-sm'));
+          }
+          head.append(left, right);
+          item.append(head);
+
+          const patternLine = el('div', tr.findRegex || '(空表达式)', 'cs-regex-trace-pattern cs-mono');
+          patternLine.dataset.role = 'trace-pattern';
+          item.append(patternLine);
+
+          const errLine = el('div', '', 'cs-regex-trace-error');
+          errLine.dataset.role = 'trace-error';
+          item.append(errLine);
+
+          if (liveRx && state.previewEditingRegexIdx === tr.liveIdx) {
+            const editor = el('div', '', 'cs-regex-inline-edit');
+            const findIn = el('input');
+            findIn.type = 'text';
+            findIn.className = 'cs-mono';
+            findIn.value = liveRx.findRegex || '';
+            findIn.placeholder = '/<st_bar>([\\s\\S]*?)<\\/st_bar>/g';
+            findIn.oninput = () => {
+              liveRx.findRegex = findIn.value;
+              markDirty();
+              schedulePreviewRefresh();
+            };
+            const repIn = el('textarea');
+            repIn.rows = 4;
+            repIn.className = 'cs-mono';
+            repIn.value = liveRx.replaceString || '';
+            repIn.oninput = () => {
+              liveRx.replaceString = repIn.value;
+              markDirty();
+              schedulePreviewRefresh();
+            };
+            editor.append(makeField('findRegex', findIn), makeField('replaceString', repIn));
+            item.append(editor);
+          }
+          traceListHost.append(item);
+        }
+      }
+
+      // Always sync live hit counts and error text without recreating inline inputs
+      const rows = traceListHost.querySelectorAll('.cs-regex-trace-item');
+      pipe.traces.forEach((tr, i) => {
+        const row = rows[i];
+        if (!row) return;
+        const badge = row.querySelector('[data-role="trace-status"]');
+        const pat = row.querySelector('[data-role="trace-pattern"]');
+        const errEl = row.querySelector('[data-role="trace-error"]');
+        if (pat) pat.textContent = tr.findRegex || '(空表达式)';
+        if (errEl) {
+          errEl.hidden = !tr.error;
+          errEl.textContent = tr.error ? `[正则语法错误] ${tr.error}` : '';
+        }
+        if (badge) {
+          if (tr.disabled) {
+            badge.textContent = '[停用]';
+            badge.className = 'cs-badge';
+          } else if (tr.error) {
+            badge.textContent = '[语法错误]';
+            badge.className = 'cs-badge cs-badge-amber';
+          } else if (!tr.placementMatched) {
+            badge.textContent = 'placement 不匹配';
+            badge.className = 'cs-badge';
+          } else if (!tr.appliesToDisplay && tr.appliesToPrompt) {
+            badge.textContent = tr.promptHits > 0 ? `仅提示词层 (${tr.promptHits})` : '仅提示词层';
+            badge.className = 'cs-badge cs-badge-blue';
+          } else if (tr.displayHits > 0) {
+            badge.textContent = `[命中 ${tr.displayHits} 次]`;
+            badge.className = 'cs-badge cs-badge-green';
+          } else {
+            badge.textContent = '[未命中]';
+            badge.className = 'cs-badge';
+          }
+        }
+      });
+    };
+
+    const schedulePreviewRefresh = () => {
+      clearTimeout(previewDebounceTimer);
+      previewDebounceTimer = setTimeout(() => refreshPreviewOutput(false), 80);
+    };
+
+    // 1. Controls Card
+    const ctrlCard = el('div', '', 'cs-card cs-preview-controls');
+    const ctrlHead = el('div', '', 'cs-card-head');
+    const headLeft = el('div', '', 'cs-row');
+    headLeft.append(el('h3', '状态栏与局部正则实时预览', 'cs-card-title'), hitBadgeSlot);
+    ctrlHead.append(headLeft, makeBtn('跳转到正则与脚本编辑', jumpToRegexEditor, 'cs-btn cs-btn-sm'));
+    ctrlCard.append(ctrlHead);
+
+    const sourceOptions = [['first_mes', '主开场白']];
+    altList.forEach((_, idx) => sourceOptions.push([`alt:${idx + 1}`, `差分开场白 #${idx + 1}`]));
+    if (playReply) sourceOptions.push(['play_last', '最近一轮试演回复']);
+    sourceOptions.push(['custom', '自定义测试文本']);
+
+    const sourceSel = makeSelect(sourceOptions, state.previewSource, v => {
+      state.previewSource = v;
+      customBoxWrap.hidden = v !== 'custom';
+      if (v === 'custom' && !state.previewCustomText.trim()) {
+        state.previewCustomText = resolvePreviewRawText(card);
+        customArea.value = state.previewCustomText;
+      }
+      refreshPreviewOutput(true);
+    });
+    const placeSel = makeSelect([
+      ['2', 'AI 回复 (placement=2)'],
+      ['1', '用户消息 (placement=1)']
+    ], String(state.previewPlacement), v => {
+      state.previewPlacement = Number(v) === 1 ? 1 : 2;
+      refreshPreviewOutput(true);
+    });
+    const themeSel = makeSelect([
+      ['auto', '跟随工坊主题'],
+      ['dark', '酒馆深色气泡'],
+      ['light', '酒馆浅色气泡']
+    ], state.previewTheme, v => {
+      state.previewTheme = v;
+      refreshPreviewOutput(false);
+    });
+    const viewportSel = makeSelect([
+      ['desktop', '桌面宽幅'],
+      ['mobile', '手机窄屏 (390px)']
+    ], state.previewViewport, v => {
+      state.previewViewport = v;
+      stageWrap.className = 'cs-preview-stage-wrap' + (v === 'mobile' ? ' is-mobile' : '');
+    });
+
+    const toolbar = el('div', '', 'cs-preview-toolbar');
+    toolbar.append(
+      makeField('预览文本来源', sourceSel),
+      makeField('消息角色', placeSel),
+      makeField('预览主题', themeSel),
+      makeField('视口宽度', viewportSel)
+    );
+    ctrlCard.append(toolbar);
+
+    const pendingTotal = (Array.isArray(state.thread?.changes) ? state.thread.changes : [])
+      .filter(c => c && c.selected && isPreviewRelevantProposal(c)).length;
+    const [pendingWrap] = makeCheck(
+      pendingTotal ? `叠加待审勾选提案预览 (${pendingTotal})` : '叠加待审勾选提案预览',
+      state.previewIncludePending,
+      v => {
+        state.previewIncludePending = v;
+        refreshPreviewOutput(true);
+      }
+    );
+
+    const userIn = el('input');
+    userIn.type = 'text';
+    userIn.value = state.previewUserName || '你';
+    userIn.placeholder = '你';
+    userIn.oninput = () => {
+      state.previewUserName = userIn.value;
+      schedulePreviewRefresh();
+    };
+
+    const varsIn = el('input');
+    varsIn.type = 'text';
+    varsIn.value = state.previewVarsText || '';
+    varsIn.placeholder = '例如：好感度=25, 地点=二楼阁楼';
+    varsIn.oninput = () => {
+      state.previewVarsText = varsIn.value;
+      schedulePreviewRefresh();
+    };
+
+    const varsRow = el('div', '', 'cs-preview-vars-row');
+    varsRow.append(
+      pendingWrap,
+      makeField('{{user}} 称呼', userIn),
+      makeField('变量键值覆盖 (供 {{getvar}} / MVU 预览)', varsIn)
+    );
+    ctrlCard.append(varsRow, varsHintEl);
+
+    const customBtns = el('div', '', 'cs-row');
+    customBtns.append(
+      makeBtn('复制当前开场到自定义', () => {
+        state.previewCustomText = String(card.first_mes || '');
+        customArea.value = state.previewCustomText;
+        refreshPreviewOutput(false);
+      }, 'cs-btn cs-btn-sm'),
+      makeBtn('附带 <st_bar> 示例标签', () => {
+        const cur = customArea.value.trim();
+        state.previewCustomText = cur ? `${cur}\n\n${SAMPLE_ST_BAR_SNIPPET}` : SAMPLE_ST_BAR_SNIPPET;
+        customArea.value = state.previewCustomText;
+        refreshPreviewOutput(false);
+      }, 'cs-btn cs-btn-sm'),
+      makeBtn('附带 MVU <StatusPlaceHolderImpl/> 示例', () => {
+        const cur = customArea.value.trim();
+        state.previewCustomText = cur ? `${cur}\n\n<StatusPlaceHolderImpl/>` : '<StatusPlaceHolderImpl/>';
+        customArea.value = state.previewCustomText;
+        refreshPreviewOutput(false);
+      }, 'cs-btn cs-btn-sm')
+    );
+    customArea.oninput = () => {
+      state.previewCustomText = customArea.value;
+      schedulePreviewRefresh();
+    };
+    customBoxWrap.append(makeField('自定义测试文本', customArea), customBtns);
+    ctrlCard.append(customBoxWrap);
+    panel.append(ctrlCard);
+
+    // 2. Smart helper / diagnostic banner
+    panel.append(diagnosticBannerSlot);
+
+    // 3. Live Sandboxed Preview Stage Card
+    const stageCard = el('div', '', 'cs-card cs-preview-stage-card');
+    const stageHead = el('div', '', 'cs-card-head');
+    stageHead.append(
+      el('h4', '渲染结果（沙箱隔离 · 脚本已禁用）', 'cs-card-title'),
+      el('span', '拖动预览框底边可调整高度', 'cs-field-hint')
+    );
+    stageCard.append(stageHead, stageWrap);
+    panel.append(stageCard);
+
+    // 4. Regex Hit Trace & Quick-Tune Card
+    const traceCard = el('div', '', 'cs-card');
+    const traceHead = el('div', '', 'cs-card-head');
+    traceHead.append(
+      el('h4', '局部正则命中诊断与快速调参', 'cs-card-title'),
+      el('span', '按执行顺序展示', 'cs-field-hint')
+    );
+    traceCard.append(traceHead, traceListHost);
+    panel.append(traceCard);
+
+    // 5. Collapsible Source & Prompt Layer Inspector
+    const srcDet = el('details', '', 'cs-card cs-ext-panel');
+    const srcSummary = el('summary', '', 'cs-ext-summary');
+    srcSummary.append(el('strong', '查看渲染后 HTML 源码与模型提示词层 (Prompt) 净文本'));
+    const srcBody = el('div', '', 'cs-ext-body');
+    srcBody.append(
+      makeField('前端渲染层输出 (HTML)', htmlSourcePre),
+      makeField('模型上下文层输出 (Prompt View · 应用 promptOnly 正则后)', promptSourcePre)
+    );
+    srcDet.append(srcSummary, srcBody);
+    panel.append(srcDet);
+
+    refreshPreviewOutput(true);
+  }
+
   function renderActivePanel() {
     const panel = document.getElementById('cs-panel');
     if (!panel) return;
-    if (state.activeTab === 'persona' && state.card?.kind === 'worldbook') state.activeTab = 'review';
+    if ((state.activeTab === 'persona' || state.activeTab === 'statusbar') && state.card?.kind === 'worldbook') state.activeTab = 'review';
     panel.replaceChildren();
-    const renderers = {review:renderReview, settings:renderSettings, persona:renderPersonaTab, lorebook:renderLorebookTab, cliche:renderClicheTab};
+    const renderers = {review:renderReview, settings:renderSettings, persona:renderPersonaTab, lorebook:renderLorebookTab, statusbar:renderStatusbarPreviewTab, cliche:renderClicheTab};
     renderers[state.activeTab](panel);
   }
 
@@ -3906,6 +5407,7 @@
   });
 
   async function bootstrap() {
+    connectKeepalivePort();
     applyTheme(state.theme);
     renderAll();
     try {

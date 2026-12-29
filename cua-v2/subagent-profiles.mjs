@@ -295,7 +295,7 @@ export function createSubagentProfileStore({ runtimeDir, useDpapi = process.plat
       supports_vision: Boolean(p.supports_vision),
       max_tokens: Number(p.max_tokens) || 4096,
       temperature: Number.isFinite(Number(p.temperature)) ? Number(p.temperature) : 0.2,
-      timeout_seconds: Number(p.timeout_seconds) || 120,
+      timeout_seconds: Number(p.timeout_seconds) || 600,
       has_api_key: Boolean(p.api_key_encrypted),
       api_key_masked: p.api_key_masked || '',
       updated_at: p.updated_at || null
@@ -391,9 +391,9 @@ export function createSubagentProfileStore({ runtimeDir, useDpapi = process.plat
       enabled: input.enabled !== undefined ? Boolean(input.enabled) : (existing ? existing.enabled !== false : true),
       supports_tools: input.supports_tools !== undefined ? Boolean(input.supports_tools) : (existing ? existing.supports_tools !== false : true),
       supports_vision: input.supports_vision !== undefined ? Boolean(input.supports_vision) : Boolean(existing?.supports_vision),
-      max_tokens: Math.max(256, Math.min(32768, Math.round(Number(input.max_tokens) || existing?.max_tokens || 4096))),
+      max_tokens: Math.max(256, Math.min(65536, Math.round(Number(input.max_tokens) || existing?.max_tokens || 4096))),
       temperature: Number.isFinite(Number(input.temperature)) ? Math.max(0, Math.min(2, Number(input.temperature))) : (existing?.temperature ?? 0.2),
-      timeout_seconds: Math.max(15, Math.min(600, Math.round(Number(input.timeout_seconds) || existing?.timeout_seconds || 120))),
+      timeout_seconds: Math.max(15, Math.min(1800, Math.round(Number(input.timeout_seconds) || existing?.timeout_seconds || 600))),
       api_key_encrypted,
       api_key_masked,
       updated_at: new Date().toISOString()
@@ -578,7 +578,7 @@ export function createSubagentProfileStore({ runtimeDir, useDpapi = process.plat
 
     const started = Date.now();
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 20000);
+    const timer = setTimeout(() => ctl.abort(), 120000);
     try {
       const res = await fetchImpl(endpoint, {
         method: 'POST',
@@ -587,7 +587,7 @@ export function createSubagentProfileStore({ runtimeDir, useDpapi = process.plat
         body: JSON.stringify({
           model: target.model,
           messages: [{ role: 'user', content: 'Reply with OK only.' }],
-          max_tokens: 16,
+          max_tokens: 256,
           temperature: 0
         })
       });
@@ -602,7 +602,27 @@ export function createSubagentProfileStore({ runtimeDir, useDpapi = process.plat
       }
       let data = null;
       try { data = JSON.parse(text); } catch {}
-      const reply = data?.choices?.[0]?.message?.content || '';
+      if (data?.error) {
+        return {
+          ok: false,
+          status: res.status,
+          elapsed_ms: Date.now() - started,
+          error: String(data.error?.message || JSON.stringify(data.error)).slice(0, 240)
+        };
+      }
+      const msg = data?.choices?.[0]?.message || {};
+      const rawContent = msg?.content;
+      let reply = Array.isArray(rawContent)
+        ? rawContent.map(part => (typeof part === 'string' ? part : (part?.text || ''))).join('')
+        : String(rawContent || '');
+      if (!reply.trim()) {
+        const reasoning = typeof msg?.reasoning_content === 'string'
+          ? msg.reasoning_content.trim()
+          : '';
+        if (reasoning) {
+          reply = reasoning.slice(0, 80) || 'OK (reasoning)';
+        }
+      }
       return {
         ok: true,
         status: res.status,

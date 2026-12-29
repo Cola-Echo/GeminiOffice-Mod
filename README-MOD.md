@@ -58,10 +58,10 @@
    ```powershell
    node tests/run-all.mjs
    ```
-2. **同步到已安装的 `%LOCALAPPDATA%\GeminiOffice`**（先预演查看变更，再执行同步，会自动备份原文件）：
+2. **增量同步到已有安装**。仅安装一个版本时，脚本会自动选择 `%LOCALAPPDATA%\GeminiOffice-Mod` 或原版的 `%LOCALAPPDATA%\GeminiOffice`。两版共存或安装在其他位置时，用 `-TargetRoot` 指定目标。以下示例更新 Mod 版，先预演再执行，覆盖前会备份原文件。
    ```powershell
-   .\apply-mod-to-local.ps1 -DryRun
-   .\apply-mod-to-local.ps1
+   .\apply-mod-to-local.ps1 -TargetRoot "$env:LOCALAPPDATA\GeminiOffice-Mod" -DryRun
+   .\apply-mod-to-local.ps1 -TargetRoot "$env:LOCALAPPDATA\GeminiOffice-Mod"
    ```
 3. **在 Gemini 网页端配置**：打开页面上的「项目与技能」面板 → 切到 **设置** 标签页，即可看到新增的：
    - **防报错与换段策略**

@@ -1377,6 +1377,7 @@ export function createSubagentManager({
     profileStore,
     cardStudio,
     isEconomyReceipts: () => profileStore.isEconomyReceipts(),
+    hasActiveWork: () => activeControllers.size > 0 || Boolean(cardStudio?.hasActiveJobs?.()),
     getCatalogSummary,
     handleAction,
     handleControl

@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import vm from 'node:vm';
 import { setTimeout as delay } from 'node:timers/promises';
+import http from 'node:http';
 import { createSubagentManager } from '../cua-v2/subagent-manager.mjs';
 import { SUBAGENT_CONTROL_METHODS } from '../cua-v2/executor-server.mjs';
 
@@ -539,6 +540,29 @@ async function testIsolatedCardStudioBackend() {
     assert.equal(fmtSentPayload.preferences.detected_content_format,'ejs_dynamic');
     assert.equal(fmtSentPayload.preferences.has_ejs_templates,true);
     assert.equal(fmtSentPayload.preferences.has_nsfw_entries,true);
+    assert.match(capturedApiCalls.at(-3).body.messages[0].content,/描写尺度只影响措辞/);
+    const writingModules = ['character_drive','voice_fingerprint','relationship_arc'];
+    replies.push(
+      {action:'read_guide',guide:'nsfw-intimate-format'},
+      {action:'read_guide',guide:'card-and-worldbook-formats'},
+      {action:'finish',answer:'已补充日常对白。',changes:[{target:'mes_example',text:'<START>\n{{char}}: 五点四十我就走。'}]}
+    );
+    const daily = await waitForRun(await startFmt({
+      message:'补充日常对白', nsfw_mode:'none', nsfw_register:'intense',
+      richness_modules:[...writingModules,'relationship_arc','unknown']
+    }));
+    assert.equal(daily.error,undefined);
+    assert.equal(daily.result.changes[0].target,'mes_example');
+    const dailyMessages = capturedApiCalls.at(-1).body.messages;
+    const dailyPrefs = JSON.parse(dailyMessages[1].content).preferences;
+    assert.equal(dailyPrefs.nsfw_register,'auto');
+    assert.deepEqual(dailyPrefs.richness_modules,writingModules);
+    assert.doesNotMatch(dailyMessages[0].content,/亲密文风档位=intense/);
+    assert.equal(JSON.parse(dailyMessages[3].content).result.skipped,true);
+    for (const key of writingModules) {
+      assert.ok(dailyMessages[0].content.includes(key));
+      assert.ok(JSON.parse(dailyMessages[5].content).result.content.includes(key));
+    }
 
     // Reject empty description when NOT worldbook_first / allow_empty
     replies.push({action:'finish',answer:'错误清空',changes:[{target:'description',text:''}]});
@@ -690,6 +714,681 @@ async function testIsolatedCardStudioBackend() {
   }
 }
 
+async function testTimeoutAndResilienceRegressions() {
+  const tempRuntime = await mkdtemp(join(tmpdir(), 'go-card-studio-resilience-'));
+  const prevGlobalHome = process.env.GEMINI_OFFICE_GLOBAL_HOME;
+  const prevStateDir = process.env.GEMINI_OFFICE_STATE_DIR;
+  process.env.GEMINI_OFFICE_GLOBAL_HOME = join(tempRuntime, 'fake-home');
+  process.env.GEMINI_OFFICE_STATE_DIR = join(tempRuntime, 'state');
+
+  const replies = [];
+  const captured = [];
+  const mockFetch = async (url, init) => {
+    captured.push({ url, body: JSON.parse(init.body) });
+    const next = replies.shift();
+    assert.ok(next !== undefined, 'Unexpected mockFetch call');
+    if (typeof next === 'function') return next(url, init);
+    return Response.json(next);
+  };
+
+  let sseServer = null;
+  try {
+    const manager = createSubagentManager({
+      runtimeDir: tempRuntime,
+      useDpapi: false,
+      fetchImpl: mockFetch,
+      callTool: async () => ({ content: [] }),
+      listTools: async () => []
+    });
+
+    // 1. Default timeout_seconds === 600 & max_tokens up to 65536
+    const createdProf = await manager.handleControl('subagent_upsert_profile', {
+      name: 'Default600Test',
+      base_url: 'http://127.0.0.1:19998/v1',
+      model: 'gemini-4-neon',
+      api_key: 'sk-test-600',
+      max_tokens: 65536,
+      enabled: true
+    });
+    assert.equal(createdProf.ok, true);
+    assert.equal(createdProf.profile.timeout_seconds, 600);
+    assert.equal(createdProf.profile.max_tokens, 65536);
+
+    await manager.handleControl('card_studio_save_prefs', { selected_profile_id: createdProf.profile.id });
+
+    // testProfile handles reasoning_content fallback when content is empty and sends max_tokens >= 256
+    replies.push({
+      model: 'gemini-4-neon',
+      choices: [{ message: { content: '', reasoning_content: 'thinking verified OK' } }]
+    });
+    const pingRes = await manager.handleControl('subagent_test_profile', { id: createdProf.profile.id });
+    assert.equal(pingRes.ok, true);
+    assert.equal(captured.at(-1).body.max_tokens, 256);
+    assert.ok(pingRes.reply.includes('thinking verified OK'));
+
+    const waitFor = async ({ ok, run_id, error }) => {
+      assert.equal(ok, true, error);
+      for (let i = 0; i < 500; i++) {
+        const st = await manager.handleControl('card_studio_agent_status', { run_id });
+        assert.equal(st.ok, true, st.error);
+        if (st.done) return st;
+        await delay(10);
+      }
+      assert.fail('Card Agent timed out in resilience test');
+    };
+
+    const baseCard = {
+      kind: 'card',
+      name: '周谨',
+      description: '第一段是旧开头。  \n第二段是中间内容。\n第三段是旧结尾。',
+      first_mes: '门外下雨了。',
+      lorebook_entries: [
+        { id: 1, enabled: true, constant: true, comment: '基础', content: '核心规则。', keys: [] }
+      ]
+    };
+
+    // 2. <thought>...</thought> stripping + bare newline inside JSON string + finish_reason:'length' with valid complete JSON
+    replies.push({
+      model: 'gemini-4-neon',
+      choices: [{
+        finish_reason: 'length',
+        message: {
+          content: '<thought>先思考一下</thought>```json\n{"action":"finish","answer":"第一行\n第二行","changes":[{"target":"description","find":"第一段是旧开头。","text":"第一段已更新。","reason":"更新开头"}]}\n```'
+        }
+      }]
+    });
+    const rLen = await waitFor(await manager.handleControl('card_studio_generate', {
+      mode: 'edit', card: baseCard, message: '更新开头', history: [], greeting: 'first_mes', excluded: [], pinned: []
+    }));
+    assert.equal(rLen.error, undefined, rLen.error);
+    assert.equal(rLen.result.answer, '第一行\n第二行');
+    assert.equal(rLen.result.changes.length, 1);
+
+    // 3. HTTP 200 upstream data.error propagation
+    replies.push({ error: { message: 'upstream quota exhausted' } });
+    const rErr = await waitFor(await manager.handleControl('card_studio_generate', {
+      mode: 'edit', card: baseCard, message: '触发错误', history: [], greeting: 'first_mes', excluded: [], pinned: []
+    }));
+    assert.match(rErr.error, /upstream quota exhausted/);
+
+    // 4. ask & play plain-text fallback
+    replies.push({ model: 'gemini-4-neon', choices: [{ message: { content: '这是一段纯文本分析结论，没有包裹 JSON。' } }] });
+    const rAsk = await waitFor(await manager.handleControl('card_studio_generate', {
+      mode: 'ask', card: baseCard, message: '简单点评', history: [], greeting: 'first_mes', excluded: [], pinned: []
+    }));
+    assert.equal(rAsk.error, undefined);
+    assert.equal(rAsk.result.answer, '这是一段纯文本分析结论，没有包裹 JSON。');
+
+    replies.push({ model: 'gemini-4-neon', choices: [{ message: { content: '“别站在门口淋雨。”' } }] });
+    const rPlay = await waitFor(await manager.handleControl('card_studio_generate', {
+      mode: 'play', card: baseCard, message: '我推开门。', history: [], greeting: 'first_mes', excluded: [], pinned: []
+    }));
+    assert.equal(rPlay.error, undefined);
+    assert.equal(rPlay.result.answer, '“别站在门口淋雨。”');
+
+    // 5. Multiple partial find/text edits on same target auto-merged + whitespace-tolerant match + partial batch salvage
+    replies.push({
+      model: 'gemini-4-neon',
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            action: 'finish',
+            answer: '已完成合并修订。',
+            changes: [
+              { target: 'description', find: '第一段是旧开头。', text: '第一段是新开头。', reason: '改开头' },
+              { target: 'description', find: '第三段是旧结尾。', text: '第三段是新结尾。', reason: '改结尾' },
+              { target: 'lore:99', text: '不存在的目标', reason: '应被跳过而非炸掉整轮' }
+            ]
+          })
+        }
+      }]
+    });
+    const rMerge = await waitFor(await manager.handleControl('card_studio_generate', {
+      mode: 'edit', card: baseCard, message: '同时改开头和结尾', history: [], greeting: 'first_mes', excluded: [], pinned: []
+    }));
+    assert.equal(rMerge.error, undefined, rMerge.error);
+    assert.equal(rMerge.result.changes.length, 1);
+    assert.ok(rMerge.result.changes[0].text.includes('第一段是新开头。'));
+    assert.ok(rMerge.result.changes[0].text.includes('第三段是新结尾。'));
+    assert.match(rMerge.result.answer, /已自动跳过 1 项/);
+
+    // Whitespace-tolerant unique find match (trailing spaces differ)
+    replies.push({
+      model: 'gemini-4-neon',
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            action: 'finish',
+            answer: '已匹配多行。',
+            changes: [
+              { target: 'description', find: '第一段是旧开头。\n第二段是中间内容。', text: '一二段已替换。', reason: '空白容错' }
+            ]
+          })
+        }
+      }]
+    });
+    const rWs = await waitFor(await manager.handleControl('card_studio_generate', {
+      mode: 'edit', card: baseCard, message: '空白容错', history: [], greeting: 'first_mes', excluded: [], pinned: []
+    }));
+    assert.equal(rWs.error, undefined, rWs.error);
+    assert.equal(rWs.result.changes.length, 1);
+
+    // 6. Real node:http transport (default fetchImpl === globalThis.fetch): SSE stream + JSON fallback + hasActiveWork()
+    let mode = 'sse';
+    sseServer = http.createServer((req, res) => {
+      let reqBody = '';
+      req.on('data', chunk => { reqBody += chunk; });
+      req.on('end', () => {
+        if (mode === 'sse') {
+          res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+          res.write(': keep-alive\n\n');
+          res.write('data: ' + JSON.stringify({ model: 'sse-test-model', choices: [{ delta: { content: '{"action":"finish",' } }] }) + '\n\n');
+          setTimeout(() => {
+            res.write('data: ' + JSON.stringify({ model: 'sse-test-model', choices: [{ delta: { content: '"answer":"SSE流式成功","changes":[]}' }, finish_reason: 'stop' }] }) + '\n\n');
+            res.write('data: [DONE]\n\n');
+            res.end();
+          }, 80);
+        } else {
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            model: 'json-test-model',
+            choices: [{ finish_reason: 'stop', message: { content: '{"action":"finish","answer":"JSON兼容成功","changes":[]}' } }]
+          }));
+        }
+      });
+    });
+    await new Promise(resolve => sseServer.listen(0, '127.0.0.1', resolve));
+    const port = sseServer.address().port;
+
+    const liveManager = createSubagentManager({
+      runtimeDir: tempRuntime,
+      useDpapi: false,
+      callTool: async () => ({ content: [] }),
+      listTools: async () => []
+    });
+    const liveProf = await liveManager.handleControl('subagent_upsert_profile', {
+      name: 'LiveHttpTest',
+      base_url: `http://127.0.0.1:${port}/v1`,
+      model: 'live-model',
+      api_key: 'sk-live',
+      timeout_seconds: 600,
+      enabled: true
+    });
+    await liveManager.handleControl('card_studio_save_prefs', { selected_profile_id: liveProf.profile.id });
+
+    const sseStart = await liveManager.handleControl('card_studio_generate', {
+      mode: 'edit', card: baseCard, message: '测试SSE', history: [], greeting: 'first_mes', excluded: [], pinned: []
+    });
+    assert.equal(sseStart.ok, true);
+    assert.equal(liveManager.hasActiveWork(), true, 'hasActiveWork must be true while Card Studio job is running');
+    let sseDone = null;
+    for (let i = 0; i < 200; i++) {
+      const st = await liveManager.handleControl('card_studio_agent_status', { run_id: sseStart.run_id });
+      if (st.done) { sseDone = st; break; }
+      await delay(15);
+    }
+    assert.ok(sseDone && !sseDone.error, sseDone?.error);
+    assert.equal(sseDone.result.answer, 'SSE流式成功');
+    assert.equal(sseDone.result.model, 'sse-test-model');
+    assert.equal(liveManager.hasActiveWork(), false, 'hasActiveWork must return false after job completes');
+
+    mode = 'json';
+    const jsonStart = await liveManager.handleControl('card_studio_generate', {
+      mode: 'edit', card: baseCard, message: '测试JSON回退', history: [], greeting: 'first_mes', excluded: [], pinned: []
+    });
+    let jsonDone = null;
+    for (let i = 0; i < 200; i++) {
+      const st = await liveManager.handleControl('card_studio_agent_status', { run_id: jsonStart.run_id });
+      if (st.done) { jsonDone = st; break; }
+      await delay(15);
+    }
+    assert.ok(jsonDone && !jsonDone.error, jsonDone?.error);
+    assert.equal(jsonDone.result.answer, 'JSON兼容成功');
+  } finally {
+    if (sseServer) await new Promise(resolve => sseServer.close(resolve));
+    if (prevGlobalHome === undefined) delete process.env.GEMINI_OFFICE_GLOBAL_HOME;
+    else process.env.GEMINI_OFFICE_GLOBAL_HOME = prevGlobalHome;
+    if (prevStateDir === undefined) delete process.env.GEMINI_OFFICE_STATE_DIR;
+    else process.env.GEMINI_OFFICE_STATE_DIR = prevStateDir;
+    await rm(tempRuntime, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function testStatusbarRegexPreviewEngineAndTab() {
+  const studioCode = await readFile(resolve('auto-insert/card-studio.js'), 'utf8');
+
+  function makeMockDom() {
+    const byId = new Map();
+
+    function matchSimpleSelector(node, sel) {
+      if (!node || !sel) return false;
+      const s = sel.trim();
+      if (s.startsWith('#')) return node.id === s.slice(1);
+      if (s.startsWith('.')) return node.classList.contains(s.slice(1));
+      const attrMatch = s.match(/^\[([a-zA-Z0-9_-]+)="([^"]*)"\]$/);
+      if (attrMatch) return node.getAttribute(attrMatch[1]) === attrMatch[2];
+      return node.tagName === s.toUpperCase();
+    }
+
+    function queryAll(root, selector) {
+      const parts = selector.trim().split(/\s+/);
+      const out = [];
+      function walk(node) {
+        for (const ch of node.children) {
+          if (matchSimpleSelector(ch, parts[parts.length - 1])) {
+            let ok = true;
+            if (parts.length > 1) {
+              let ancestor = ch.parentNode;
+              for (let i = parts.length - 2; i >= 0; i--) {
+                while (ancestor && !matchSimpleSelector(ancestor, parts[i])) {
+                  ancestor = ancestor.parentNode;
+                }
+                if (!ancestor) { ok = false; break; }
+                ancestor = ancestor.parentNode;
+              }
+            }
+            if (ok) out.push(ch);
+          }
+          walk(ch);
+        }
+      }
+      walk(root);
+      return out;
+    }
+
+    function createEl(tag) {
+      const attrs = new Map();
+      let _className = '';
+      let _text = '';
+      const node = {
+        tagName: String(tag || 'div').toUpperCase(),
+        id: '',
+        parentNode: null,
+        children: [],
+        dataset: {},
+        style: { setProperty() {} },
+        hidden: false,
+        disabled: false,
+        checked: false,
+        value: '',
+        type: '',
+        srcdoc: '',
+        scrollTop: 0,
+        open: false,
+        get className() { return _className; },
+        set className(v) { _className = String(v || ''); },
+        get firstChild() { return node.children[0] || null; },
+        get lastChild() { return node.children[node.children.length - 1] || null; },
+        classList: {
+          contains: c => _className.split(/\s+/).filter(Boolean).includes(c),
+          add: c => {
+            const set = new Set(_className.split(/\s+/).filter(Boolean));
+            set.add(c);
+            _className = [...set].join(' ');
+          },
+          remove: c => {
+            _className = _className.split(/\s+/).filter(x => x && x !== c).join(' ');
+          },
+          toggle: (c, force) => {
+            const has = node.classList.contains(c);
+            const next = force !== undefined ? Boolean(force) : !has;
+            if (next) node.classList.add(c);
+            else node.classList.remove(c);
+            return next;
+          }
+        },
+        get textContent() {
+          if (_text) return _text;
+          return node.children.map(c => c.textContent || '').join('');
+        },
+        set textContent(v) {
+          _text = String(v ?? '');
+          node.children = [];
+        },
+        setAttribute(k, v) {
+          const val = String(v ?? '');
+          attrs.set(k.toLowerCase(), val);
+          if (k === 'id') { node.id = val; byId.set(val, node); }
+          if (k === 'class') _className = val;
+        },
+        getAttribute(k) {
+          const key = k.toLowerCase();
+          if (attrs.has(key)) return attrs.get(key);
+          if (key === 'id') return node.id || null;
+          if (key === 'class') return _className || null;
+          return null;
+        },
+        append(...items) {
+          for (const it of items) {
+            if (it === null || it === undefined) continue;
+            if (typeof it === 'string') {
+              _text += it;
+              continue;
+            }
+            it.parentNode = node;
+            node.children.push(it);
+            if (it.id) byId.set(it.id, it);
+          }
+        },
+        replaceChildren(...items) {
+          node.children = [];
+          _text = '';
+          node.append(...items);
+        },
+        remove() {
+          if (!node.parentNode) return;
+          node.parentNode.children = node.parentNode.children.filter(c => c !== node);
+          node.parentNode = null;
+        },
+        querySelector: sel => queryAll(node, sel)[0] || null,
+        querySelectorAll: sel => queryAll(node, sel),
+        focus() {},
+        setSelectionRange() {},
+        scrollIntoView() {},
+        addEventListener() {}
+      };
+      return node;
+    }
+
+    const root = createEl('body');
+    const docEl = createEl('html');
+    const ids = [
+      'cs-workspace', 'cs-topbar', 'cs-sidebar', 'cs-agent',
+      'cs-tabs', 'cs-panel', 'cs-notice', 'cs-modal-backdrop',
+      'cs-composer', 'cs-progress'
+    ];
+    for (const id of ids) {
+      const n = createEl('div');
+      n.id = id;
+      n.setAttribute('id', id);
+      root.append(n);
+    }
+
+    return {
+      root,
+      document: {
+        documentElement: docEl,
+        body: root,
+        createElement: createEl,
+        getElementById: id => byId.get(id) || null,
+        querySelector: sel => {
+          if (sel.startsWith('#') && !sel.includes(' ')) return byId.get(sel.slice(1)) || null;
+          return queryAll(root, sel)[0] || null;
+        },
+        querySelectorAll: sel => queryAll(root, sel)
+      }
+    };
+  }
+
+  async function bootStudio(mockCard, { sourceDir = 'E:\\Mock\\Card\\src', seededThread = null } = {}) {
+    const dom = makeMockDom();
+    const store = {};
+    if (seededThread) {
+      store['go-card-agent:' + sourceDir.toLowerCase()] = seededThread;
+    }
+    const activeTimers = [];
+    const activeIntervals = [];
+    const pagehideListeners = [];
+    const sandbox = {
+      console,
+      URL,
+      URLSearchParams,
+      TextEncoder,
+      TextDecoder,
+      Blob,
+      structuredClone,
+      crypto: globalThis.crypto,
+      setTimeout: (fn, ms, ...args) => {
+        const id = setTimeout(fn, ms, ...args);
+        if (id && typeof id.unref === 'function') id.unref();
+        activeTimers.push(id);
+        return id;
+      },
+      clearTimeout,
+      setInterval: (fn, ms, ...args) => {
+        const id = setInterval(fn, ms, ...args);
+        if (id && typeof id.unref === 'function') id.unref();
+        activeIntervals.push(id);
+        return id;
+      },
+      clearInterval,
+      queueMicrotask,
+      requestAnimationFrame: fn => {
+        const id = setTimeout(fn, 0);
+        if (id && typeof id.unref === 'function') id.unref();
+        return id;
+      },
+      confirm: () => true,
+      matchMedia: () => ({ matches: false }),
+      location: { search: `?source_dir=${encodeURIComponent(sourceDir)}`, href: 'chrome-extension://test/card-studio.html' },
+      localStorage: {
+        _m: new Map(),
+        getItem(k) { return this._m.has(k) ? this._m.get(k) : null; },
+        setItem(k, v) { this._m.set(k, String(v)); },
+        removeItem(k) { this._m.delete(k); }
+      },
+      document: dom.document,
+      addEventListener(type, fn) {
+        if (type === 'pagehide' && typeof fn === 'function') pagehideListeners.push(fn);
+      },
+      removeEventListener() {},
+      chrome: {
+        runtime: {
+          lastError: null,
+          connect: () => ({ postMessage() {}, onDisconnect: { addListener() {} } }),
+          sendMessage: async msg => {
+            if (msg?.op === 'card_studio_get_prefs') {
+              return { ok: true, prefs: {}, profiles: [], studio_workspace: 'E:\\Mock' };
+            }
+            if (msg?.op === 'card_studio_skill') {
+              const action = msg.skill_params?.action;
+              if (action === 'list_projects') {
+                return { ok: true, projects: [{ name: mockCard.name, source_dir: sourceDir, lorebook_count: (mockCard.lorebook_entries || []).length, greetings_count: 1, has_avatar: false }] };
+              }
+              if (action === 'load_project') {
+                return {
+                  ok: true,
+                  source_dir: sourceDir,
+                  output_dir: 'E:\\Mock\\Card\\dist',
+                  card: structuredClone(mockCard),
+                  avatar_preview: '',
+                  charx_asset_count: 0,
+                  validation: { valid: true, errors: [], warnings: [], advisories: [], token_report: { permanent_total_tokens: 120 } }
+                };
+              }
+            }
+            return { ok: true };
+          }
+        },
+        storage: {
+          local: {
+            get: async key => {
+              const k = typeof key === 'string' ? key : '';
+              return Object.hasOwn(store, k) ? { [k]: structuredClone(store[k]) } : {};
+            },
+            set: async obj => {
+              for (const [k, v] of Object.entries(obj || {})) store[k] = structuredClone(v);
+            },
+            remove: async key => {
+              delete store[key];
+            }
+          }
+        }
+      }
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.self = sandbox;
+    sandbox.window = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(studioCode, sandbox, { filename: 'card-studio.js' });
+    // Flush async bootstrap microtasks
+    for (let i = 0; i < 8; i++) await delay(10);
+    const cleanup = () => {
+      for (const fn of pagehideListeners) {
+        try { fn(); } catch {}
+      }
+      for (const id of activeIntervals) clearInterval(id);
+      for (const id of activeTimers) clearTimeout(id);
+    };
+    return { sandbox, dom, cleanup };
+  }
+
+  const testCard = {
+    kind: 'card',
+    name: '林修远',
+    description: '修表铺老板。',
+    first_mes: '雨点敲在橱窗上。待审测试词。\n\n<st_bar>第1天 深夜｜修表铺｜擦拭机芯｜警惕 35%</st_bar>',
+    alternate_greetings: [],
+    lorebook_entries: [
+      {
+        id: 1,
+        comment: '[InitVar] 初始变量',
+        enabled: true,
+        constant: false,
+        content: JSON.stringify({ 世界: { 地点: '修表铺' }, 林修远: { 好感度: 12, 信任度: 25 } })
+      }
+    ],
+    regex_scripts: [
+      {
+        id: 'rx-bar',
+        scriptName: '四段状态栏',
+        findRegex: '/<st_bar>([^｜\\n]+?)｜([^｜\\n]+?)｜([^｜\\n]+?)｜([\\s\\S]*?)<\\/st_bar>/g',
+        replaceString: '<details class="st-card-bar" open><summary>$1 · $2</summary><div>状态：$3</div><div>心绪：$4</div></details>',
+        placement: [2],
+        disabled: false,
+        markdownOnly: true,
+        promptOnly: false
+      }
+    ]
+  };
+
+  const pendingThread = {
+    key: 'go-card-agent:' + 'E:\\Mock\\Card\\src'.toLowerCase(),
+    chat: [],
+    draft: '',
+    mode: 'edit',
+    excluded: [],
+    pinned: [],
+    structure: 0,
+    greeting: 'first_mes',
+    changes: [
+      {
+        target: 'add_regex',
+        title: '待审高亮正则',
+        selected: true,
+        regex: {
+          scriptName: '待审高亮正则',
+          findRegex: '/待审测试词/g',
+          replaceString: '<span class="pending-hit">已高亮</span>',
+          placement: [2],
+          disabled: false,
+          markdownOnly: true,
+          promptOnly: false
+        }
+      }
+    ]
+  };
+
+  const { sandbox, dom, cleanup } = await bootStudio(testCard, { seededThread: pendingThread });
+  try {
+  const pv = sandbox.GeminiOfficeCardStudioPreview;
+  assert.ok(pv, 'GeminiOfficeCardStudioPreview must be exposed');
+
+  // 1. Slash-delimited <st_bar> regex -> HTML on display only, untouched on prompt
+  const p1 = pv.runStRegexPipeline(testCard.first_mes, testCard.regex_scripts, { placement: 2, charName: '林修远', userName: '你' });
+  assert.ok(p1.displayText.includes('<details class="st-card-bar" open><summary>第1天 深夜 · 修表铺</summary><div>状态：擦拭机芯</div><div>心绪：警惕 35%</div></details>'), p1.displayText);
+  assert.ok(!p1.promptText.includes('<details class="st-card-bar"'), 'markdownOnly rule must not inject HTML into promptText');
+  assert.equal(p1.traces[0].displayHits, 1);
+
+  // 2. Bare pattern without outer slashes
+  const pBare = pv.runStRegexPipeline('正文\n<UpdateVariable>好感度:+2</UpdateVariable>', [
+    { scriptName: '剥离UV', findRegex: '<UpdateVariable>[\\s\\S]*?<\\/UpdateVariable>', replaceString: '', placement: [2], markdownOnly: true, promptOnly: true }
+  ]);
+  assert.ok(!pBare.displayText.includes('<UpdateVariable>'), pBare.displayText);
+  assert.ok(!pBare.promptText.includes('<UpdateVariable>'), pBare.promptText);
+
+  // 3. markdownOnly vs promptOnly matrix
+  const pPromptOnly = pv.runStRegexPipeline('A<update>x</update>B', [
+    { scriptName: '仅提示词', findRegex: '/<update>[\\s\\S]*?<\\/update>/g', replaceString: '', placement: [2], markdownOnly: false, promptOnly: true }
+  ]);
+  assert.ok(pPromptOnly.displayText.includes('<update>x</update>'), 'promptOnly-only rule must not alter displayText');
+  assert.equal(pPromptOnly.promptText, 'AB');
+
+  // 4. trimStrings, named capture groups, substituteRegex mode 2 escaping, and setvar/getvar
+  const { vars } = pv.extractCardPreviewVars(testCard, null, '{{setvar::好感度::25}}', '');
+  assert.equal(vars['好感度'], '25');
+  assert.equal(vars['地点'], '修表铺');
+
+  const pAdv = pv.runStRegexPipeline('A+B:[ tag值 ] 好感度={{getvar::好感度}}', [
+    {
+      scriptName: '高级特性',
+      findRegex: '/{{user}}:\\[(?<val>[^\\]]+)\\]/g',
+      replaceString: '<span class="kv">$<val></span>',
+      trimStrings: ['tag', ' '],
+      substituteRegex: 2,
+      placement: [2],
+      markdownOnly: true,
+      promptOnly: false
+    }
+  ], { userName: 'A+B', vars });
+  assert.ok(pAdv.displayText.includes('<span class="kv">值</span>'), pAdv.displayText);
+  assert.ok(pAdv.displayText.includes('好感度=25'), pAdv.displayText);
+
+  // 5. Multi-line <style> and <details> pass verbatim without injected <br>/<p>
+  const styleBlock = '<style>.bar { color: red; }\n\n.bar b { font-weight: 700; }</style>';
+  const detBlock = '<details class="st-card-bar" open>\n\n  <div>行一</div>\n\n  <div>行二</div>\n</details>';
+  const htmlOut = pv.formatStDisplayHtml(`“你来了。”\n\n${styleBlock}\n\n${detBlock}`);
+  assert.ok(htmlOut.includes(styleBlock), 'multi-line <style> must stay intact');
+  assert.ok(htmlOut.includes(detBlock), 'multi-line <details> must stay intact');
+  assert.ok(htmlOut.includes('<span class="st-quote">“你来了。”</span>'), htmlOut);
+
+  // 6. Malformed regex produces compile error trace without throwing
+  const pBad = pv.runStRegexPipeline('测试文本', [
+    { scriptName: '坏正则', findRegex: '/[unclosed/g', replaceString: 'x', placement: [2], markdownOnly: true, promptOnly: false }
+  ]);
+  assert.ok(pBad.traces[0].error.length > 0, 'malformed regex must populate trace.error');
+
+  // 7. Sandboxed srcdoc includes strict CSP meta
+  const srcdoc = pv.buildPreviewSrcdoc(htmlOut, { theme: 'dark', charName: '林修远', placement: 2 });
+  assert.ok(srcdoc.includes("default-src 'none'; style-src 'unsafe-inline'; img-src data:;"), srcdoc);
+
+  // 8. DOM tab integration: card shows 状态栏预览 tab, mounts sandboxed iframe, overlays pending add_regex and reverts on uncheck
+  const tabBtns = dom.document.getElementById('cs-tabs').querySelectorAll('button');
+  const previewTabBtn = tabBtns.find(b => b.textContent === '状态栏预览');
+  assert.ok(previewTabBtn, 'character card must display 状态栏预览 tab');
+  await previewTabBtn.onclick({ preventDefault() {} });
+  await delay(10);
+
+  const iframe = dom.document.getElementById('cs-panel').querySelector('.cs-preview-iframe');
+  assert.ok(iframe, 'preview tab must mount .cs-preview-iframe');
+  assert.equal(iframe.getAttribute('sandbox'), '');
+  assert.equal(iframe.getAttribute('referrerpolicy'), 'no-referrer');
+  assert.ok(iframe.srcdoc.includes('<details class="st-card-bar" open>'), 'iframe.srcdoc must render st_bar details');
+  assert.ok(iframe.srcdoc.includes('<span class="pending-hit">已高亮</span>'), 'pending add_regex proposal must overlay in preview');
+
+  // Uncheck pending proposal overlay and verify revert
+  const allChecks = dom.document.getElementById('cs-panel').querySelectorAll('input');
+  const pendingCheck = allChecks.find(inp => inp.type === 'checkbox' && inp.checked && inp.parentNode?.textContent?.includes('叠加待审勾选提案预览'));
+  assert.ok(pendingCheck, 'must render pending overlay checkbox');
+  pendingCheck.checked = false;
+  pendingCheck.onchange();
+  assert.ok(!iframe.srcdoc.includes('pending-hit'), 'unchecking pending overlay must revert preview');
+  assert.ok(iframe.srcdoc.includes('待审测试词'), 'original text must reappear after reverting pending overlay');
+
+  // 9. Standalone worldbook hides 状态栏预览 tab
+  const wbCard = { kind: 'worldbook', name: '测试世界书', lorebook_entries: [] };
+  const { dom: wbDom, cleanup: wbCleanup } = await bootStudio(wbCard, { sourceDir: 'E:\\Mock\\WB\\src' });
+  try {
+    const wbTabLabels = wbDom.document.getElementById('cs-tabs').querySelectorAll('button').map(b => b.textContent);
+    assert.ok(!wbTabLabels.includes('状态栏预览'), `worldbook must hide 状态栏预览 tab: ${wbTabLabels}`);
+  } finally {
+    wbCleanup();
+  }
+  } finally {
+    cleanup();
+  }
+}
+
 async function main() {
   // 1. Verify zero emojis & zero innerHTML in all Card Studio and skill files
   const filesToCheck = [
@@ -736,6 +1435,12 @@ async function main() {
 
   await testIsolatedCardStudioBackend();
   console.log('[PASS] Strictly isolated Card Studio backend (zero web_flash fallback, user prefix slot, Agent tools, review proposals, isolation, cancellation, templates & chunked upload) verified');
+
+  await testTimeoutAndResilienceRegressions();
+  console.log('[PASS] Card Studio 600s timeout, node:http SSE/JSON dual stack, reasoning/JSON repair, partial salvage & hasActiveWork verified');
+
+  await testStatusbarRegexPreviewEngineAndTab();
+  console.log('[PASS] Card Studio Statusbar & Regex Live Preview engine, sandboxed iframe tab, pending overlay & worldbook hiding verified');
 
   // 2. End-to-end Python verification: lossless ST advanced lorebook fields, .charx multi-asset + tavern_helper, recursion cycle detector, simulate sandbox, locate-only scan_cliches, and worldbook merge
   const tempRoot = await mkdtemp(join(tmpdir(), 'go-st-skill-test-'));
@@ -1065,9 +1770,12 @@ sim_adv_card = {
     "description": "基础",
     "first_mes": "开场",
     "lorebook_entries": [
-        {"comment": "组胜出", "constant": False, "keys": ["码头"], "group": "harbor", "group_weight": 90, "content": "胜出内容。"},
-        {"comment": "组抑制", "constant": False, "keys": ["码头"], "group": "harbor", "group_weight": 10, "content": "被抑制内容。"},
-        {"comment": "延迟词条", "constant": False, "keys": ["码头"], "delay": 5, "content": "第5回合才触发。"},
+        {"comment": "组胜出", "constant": False, "keys": ["码头"], "group": "harbor", "group_weight": 90, "content": "灯塔", "prevent_recursion": False},
+        {"comment": "组抑制", "constant": False, "keys": ["码头"], "group": "harbor", "group_weight": 10, "content": "暗号", "prevent_recursion": False},
+        {"comment": "公开", "keys": ["灯塔"], "content": "已开放", "delay_until_recursion": True},
+        {"comment": "秘密", "keys": ["暗号"], "content": "未开放", "delay_until_recursion": True},
+        {"comment": "延迟词条", "constant": False, "keys": ["码头", "清晨"], "delay": 5, "content": "第5回合才触发。"},
+        {"comment": "延迟常驻", "constant": True, "delay": 5, "content": "等待。"},
         {"comment": "易误触词条", "constant": False, "keys": ["清晨"], "content": "日常易误触。"}
     ]
 }
@@ -1078,6 +1786,7 @@ sim_adv = ps.run_skill(
         "card": sim_adv_card,
         "messages": ["去码头走走。"],
         "negative_messages": ["清晨下楼买早点。"],
+        "recursive": True,
         "turn_count": 2
     },
     project_root=str(proj_dir),
@@ -1086,6 +1795,34 @@ assert any(h["comment"] == "组胜出" for h in sim_adv["direct_triggered"]), si
 assert any(h["comment"] == "组抑制" for h in sim_adv.get("suppressed_by_group", [])), sim_adv
 assert any(h["comment"] == "延迟词条" for h in sim_adv.get("delayed_skipped", [])), sim_adv
 assert any(h["comment"] == "易误触词条" and h.get("matched_in") == "negative_messages" for h in sim_adv.get("false_triggers", [])), sim_adv
+assert [h["comment"] for h in sim_adv["recursion_triggered"]] == ["公开"], sim_adv
+assert not sim_adv["constant_activated"], sim_adv
+assert [h["comment"] for h in sim_adv["false_triggers"]] == ["易误触词条"], sim_adv
+
+v3_fields = {
+    "nickname": "小林", "creator_notes_multilingual": {"zh": "笔记", "en": "Note"},
+    "source": ["https://example.org/card"],
+    "assets": [{"type": "background", "name": "garden", "uri": "https://example.org/bg.png", "ext": "png"}]
+}
+v3_data = dict(v3_fields, name="林禾", description="修复师", first_mes="六点关门。", extensions={"talkativeness": 0, "world": "Attached"})
+v3_input = temp_root / "metadata.json"
+v3_input.write_text(json.dumps({"spec": "chara_card_v3", "spec_version": "3.0", "data": v3_data}), encoding="utf-8")
+def metadata_action(action, **kwargs):
+    params = dict(action=action, source_dir=str(temp_root / "metadata_src"), **kwargs)
+    return ps.run_skill("sillytavern-card", params=params, project_root=str(proj_dir))["data"]
+
+assert metadata_action("unpack", input_path=str(v3_input))["ok"]
+assert not metadata_action("pack", formats=["worldbook"])["ok"]
+assert not metadata_action("pack", formats=["json"], card={"name": "林禾", "description": "", "first_mes": ""})["ok"]
+saved = metadata_action("load_project")["card"]
+assert (saved["description"], saved["first_mes"]) == ("修复师", "六点关门。")
+assert metadata_action("save_project", card=saved)["ok"]
+packed = metadata_action("pack", formats=["json"], output_dir=str(temp_root / "metadata_out"))
+restored = json.loads(Path(packed["artifacts"]["card_json"]).read_text(encoding="utf-8"))["data"]
+for key in ("nickname", "creator_notes_multilingual", "source"):
+    assert restored[key] == v3_fields[key], restored
+assert restored["assets"].count(v3_fields["assets"][0]) == 1, restored
+assert restored["extensions"]["talkativeness"] == 0 and restored["extensions"]["world"] == "Attached", restored
 
 # K. Dual-shape tavern_helper (dict AND tuple-list) lossless round-trip
 for shape_name, th_obj in [

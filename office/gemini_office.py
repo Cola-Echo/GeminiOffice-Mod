@@ -1646,9 +1646,6 @@ def reload_office_doc(path, app=None, *, read_only=False, close_only=False):
         }
 
 
-_EXCEL_ERROR_TOKENS = frozenset({"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"})
-
-
 def audit_workbook_formulas(path):
     """Audit an .xlsx workbook for formula counts, uncached formula cells, and Excel error values."""
     from openpyxl import load_workbook
@@ -1661,40 +1658,42 @@ def audit_workbook_formulas(path):
     wb_values = load_workbook(str(target), data_only=True, read_only=True)
     formula_count = 0
     uncached_count = 0
+    error_count = 0
     errors = []
     sheets_checked = list(wb_formula.sheetnames)
     try:
         for sname in sheets_checked:
             ws_f = wb_formula[sname]
             ws_v = wb_values[sname]
-            for r_idx, (row_f, row_v) in enumerate(zip(ws_f.iter_rows(values_only=True), ws_v.iter_rows(values_only=True)), start=1):
-                for c_idx, (vf, vv) in enumerate(zip(row_f, row_v), start=1):
-                    is_formula = isinstance(vf, str) and vf.startswith("=")
+            for row_f, row_v in zip(ws_f.iter_rows(), ws_v.iter_rows()):
+                for source, cached in zip(row_f, row_v):
+                    is_formula = source.data_type == "f"
                     if is_formula:
                         formula_count += 1
-                        if vv is None:
+                        if cached.value is None:
                             uncached_count += 1
-                    val_str = str(vv).strip() if isinstance(vv, str) else ""
-                    if val_str in _EXCEL_ERROR_TOKENS:
-                        if len(errors) < 50:
-                            from openpyxl.utils import get_column_letter
-                            coord = f"{sname}!{get_column_letter(c_idx)}{r_idx}"
-                            errors.append({
-                                "cell": coord,
-                                "error": val_str,
-                                **({"formula": vf[:120]} if is_formula else {}),
-                            })
+                    if cached.data_type != "e":
+                        continue
+                    error_count += 1
+                    if len(errors) >= 50:
+                        continue
+                    detail = {"cell": f"{sname}!{cached.coordinate}", "error": cached.value}
+                    if is_formula:
+                        formula = getattr(source.value, "text", source.value)
+                        if isinstance(formula, str):
+                            detail["formula"] = formula[:120]
+                    errors.append(detail)
     finally:
         wb_formula.close()
         wb_values.close()
 
     return {
-        "ok": len(errors) == 0,
+        "ok": error_count == 0,
         "path": str(target),
         "sheets": sheets_checked,
         "formula_count": formula_count,
         "uncached_count": uncached_count,
-        "error_count": len(errors),
+        "error_count": error_count,
         "errors": errors,
     }
 

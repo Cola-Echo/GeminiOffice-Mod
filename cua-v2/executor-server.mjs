@@ -326,11 +326,12 @@ export function shouldKeepExecutorAlive({
   hasWatches=false,
   activeRunCount=0,
   hasStatefulWork=false,
-  hasActiveSwarms=false
+  hasActiveSwarms=false,
+  hasActiveSubagents=false
 }={}) {
   if (draining) return false;
   if (pageOwner) return Boolean(hasPages);
-  return Boolean(hasWatches || activeRunCount>0 || hasStatefulWork || hasActiveSwarms);
+  return Boolean(hasWatches || activeRunCount>0 || hasStatefulWork || hasActiveSwarms || hasActiveSubagents);
 }
 
 // Bounded in-memory host image store (LRU + byte ceiling + TTL + B-13 session/token auth)
@@ -3508,7 +3509,8 @@ async function startExecutorServer() {
         hasWatches,
         activeRunCount:!pageOwner ? knownActiveRuns.size : 0,
         hasStatefulWork:!pageOwner && hasActiveStatefulWork(),
-        hasActiveSwarms:!pageOwner && Boolean(swarmBoard?.activeSwarmIds?.().length)
+        hasActiveSwarms:!pageOwner && Boolean(swarmBoard?.activeSwarmIds?.().length),
+        hasActiveSubagents:!pageOwner && Boolean(subagentManager?.hasActiveWork?.())
       });
       if (keep) armIdle();
       else close();

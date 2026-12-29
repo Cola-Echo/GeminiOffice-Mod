@@ -57,6 +57,21 @@ if ($LASTEXITCODE -ge 8) {
   throw "robocopy 复制失败，退出码: $LASTEXITCODE"
 }
 
+if ($Lite) {
+  $packages = npm.cmd --prefix $root query '.prod:not(:extraneous)' --offline --logs-max=0 | Out-String | ConvertFrom-Json
+  if ($LASTEXITCODE) { throw '无法读取本地 npm 生产依赖清单。' }
+  foreach ($package in $packages) {
+    if ($package.location -notlike 'node_modules/*') { continue }
+    $destination = Join-Path $stageDir $package.location
+    New-Item -ItemType Directory -Force -Path $destination | Out-Null
+    Get-ChildItem -LiteralPath $package.path -Force |
+      Where-Object { $_.Name -ne 'node_modules' } |
+      Copy-Item -Destination $destination -Recurse -Force
+  }
+  npm.cmd --prefix $stageDir ls --omit=dev --all --offline --logs-max=0 | Out-Null
+  if ($LASTEXITCODE) { throw '轻量版生产依赖不完整，请先在源码目录安装 package.json 声明的依赖。' }
+}
+
 # Double-check zero secrets, rotated audit logs, or local user policy overrides leaked into stage
 foreach ($forbidden in @('state', 'office-jobs', '.git', 'runtime-audit.jsonl', 'runtime-audit.rotation.lock', 'runtime-policy.json', 'desktop-handoff.txt')) {
   $p = Join-Path $stageDir $forbidden
@@ -98,6 +113,8 @@ foreach ($requiredRel in @(
   'start.ps1',
   'stop.ps1',
   'install-project-host.ps1',
+  'node_modules\@modelcontextprotocol\sdk\dist\esm\server\index.js',
+  'node_modules\@modelcontextprotocol\sdk\dist\esm\server\stdio.js',
   'cua-v2\executor-client.mjs',
   'cua-v2\executor-server.mjs',
   'cua-v2\native-gateway.mjs',

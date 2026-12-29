@@ -192,6 +192,19 @@ assert audit["formula_count"] == 1, audit
 assert audit["uncached_count"] == 1, audit
 assert audit["error_count"] == 1 and audit["errors"][0]["error"] == "#DIV/0!", audit
 
+ws["A2"].data_type = "s"
+ws["A3"].data_type = "s"
+wb.save(xlsx_path)
+literal = go.audit_workbook_formulas(xlsx_path)
+assert literal["ok"] and literal["formula_count"] == literal["error_count"] == 0, literal
+
+for row in range(1, 61):
+    ws.cell(row, 3, "#REF!")
+wb.save(xlsx_path)
+many = go.audit_workbook_formulas(xlsx_path)
+assert not many["ok"] and many["error_count"] == 60 and len(many["errors"]) == 50, many
+assert many["errors"][-1]["cell"] == "Sheet1!C50", many
+
 # B) PDF render for vision OCR
 pdf_path = base / "scan.pdf"
 doc = fitz.open()

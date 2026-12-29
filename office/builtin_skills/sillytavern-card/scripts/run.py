@@ -52,6 +52,7 @@ SELECTIVE_LOGIC_TO_INT = {
 }
 INT_TO_SELECTIVE_LOGIC = {v: k for k, v in SELECTIVE_LOGIC_TO_INT.items()}
 
+CCV3_METADATA = ("nickname", "creator_notes_multilingual", "source")
 CHARX_URI_PREFIXES = ("embeded://", "embedded://", "__asset:")
 
 AI_CLICHE_PATTERNS = [
@@ -998,15 +999,23 @@ def normalize_card_dict(raw_obj):
     preserved_ext = {
         k: v
         for k, v in ext.items()
-        if k not in ("talkativeness", "fav", "world", "depth_prompt", "regex_scripts")
+        if k not in ("talkativeness", "fav", "depth_prompt", "regex_scripts")
     }
     if isinstance(raw_obj.get("extra_extensions"), dict):
         preserved_ext = {**preserved_ext, **raw_obj["extra_extensions"]}
 
+    metadata = data or raw_obj
+    v3_fields = {key: metadata[key] for key in CCV3_METADATA if key in metadata}
+    if isinstance(metadata.get("assets"), list):
+        v3_fields["assets"] = [
+            asset for asset in metadata["assets"]
+            if isinstance(asset, dict) and asset.get("uri") and asset["uri"] != "ccdefault:" and not _extract_embedded_zip_rel(asset["uri"])
+        ]
     charx_assets = raw_obj.get("charx_assets") if isinstance(raw_obj.get("charx_assets"), list) else []
 
     return {
         "kind": "card",
+        **v3_fields,
         "name": pick_str("name", default="未命名角色").strip() or "未命名角色",
         "description": pick_str("description"),
         "personality": pick_str("personality"),
@@ -1021,7 +1030,7 @@ def normalize_card_dict(raw_obj):
         "tags": [str(t).strip() for t in tags if str(t).strip()],
         "creator": pick_str("creator"),
         "character_version": pick_str("character_version", default="1.0.0") or "1.0.0",
-        "talkativeness": str(ext.get("talkativeness") or raw_obj.get("talkativeness") or "0.5"),
+        "talkativeness": ext.get("talkativeness", raw_obj.get("talkativeness", "0.5")),
         "fav": bool(ext.get("fav", raw_obj.get("fav", False))),
         "depth_prompt": depth_prompt,
         "lorebook_meta": lorebook_meta,
@@ -1181,6 +1190,9 @@ def write_source_project(source_dir, card, clean_png=None, extra_charx_blobs=Non
         ),
         "extra_extensions": extra_ext,
     }
+    for key in (*CCV3_METADATA, "assets"):
+        if key in card:
+            manifest[key] = card[key]
     if card.get("charx_assets"):
         manifest["charx_assets"] = card["charx_assets"]
     if card.get("creation_date"):
@@ -1308,6 +1320,7 @@ def read_source_project(source_dir):
 
     return {
         "kind": "card",
+        **{k: manifest[k] for k in (*CCV3_METADATA, "assets") if k in manifest},
         "name": name_str,
         "description": read_opt("description.md"),
         "personality": read_opt("personality.md"),
@@ -1322,7 +1335,7 @@ def read_source_project(source_dir):
         "tags": [str(t).strip() for t in (manifest.get("tags") or []) if str(t).strip()],
         "creator": str(manifest.get("creator") or "").strip(),
         "character_version": str(manifest.get("character_version") or "1.0.0").strip() or "1.0.0",
-        "talkativeness": str(manifest.get("talkativeness") or "0.5"),
+        "talkativeness": manifest.get("talkativeness", "0.5"),
         "fav": bool(manifest.get("fav", False)),
         "depth_prompt": depth_prompt,
         "lorebook_meta": normalize_lorebook_meta(raw_lm, f"{name_str}世界书"),
@@ -1964,127 +1977,97 @@ def simulate_lorebook_triggers(item, messages, *, recursive=None, turn_count=Non
             return "\n".join(src_msgs[-sd:])
         return "\n".join(src_msgs)
 
-    def _build_hit_info(idx, entry, tok, extra=None):
-        rec = {
+    def _build_hit_info(idx, entry):
+        return {
             "index": idx,
             "comment": entry.get("comment") or f"条目 #{idx + 1}",
             "position_mode": entry.get("position_mode", "after_char"),
             "depth": entry.get("depth", 4),
-            "tokens": tok,
-            "group": entry.get("group") or "",
+            "tokens": estimate_tokens(entry.get("content", "")),
+            "group": entry.get("group", "").strip(),
             "group_weight": int(entry.get("group_weight", 100)),
             "sticky": int(entry.get("sticky", 0)),
             "cooldown": int(entry.get("cooldown", 0)),
             "probability": int(entry.get("probability", 100)),
             "use_probability": bool(entry.get("use_probability", True)),
         }
-        if extra:
-            rec.update(extra)
-        return rec
 
     entries = item.get("lorebook_entries") or []
     constant_hits = []
     direct_hits = []
     recursive_hits = []
     delayed_skipped = []
-    activated_indices = set()
+    suppressed_by_group = []
+    group_winners = {}
+    eligible = {}
+    false_triggers = []
 
     for idx, entry in enumerate(entries):
         if not entry.get("enabled", True):
-            continue
-        tok = estimate_tokens(entry.get("content", ""))
-        info = _build_hit_info(idx, entry, tok)
-        if entry.get("constant"):
-            constant_hits.append(info)
-            activated_indices.add(idx)
             continue
         entry_delay = int(entry.get("delay") or 0)
         if entry_delay > effective_turns:
             delayed_skipped.append({
                 "index": idx,
-                "comment": info["comment"],
+                "comment": entry.get("comment") or f"条目 #{idx + 1}",
                 "delay": entry_delay,
                 "turn_count": effective_turns,
             })
             continue
-        if not entry.get("delay_until_recursion") and _entry_matches_corpus(entry, _entry_corpus(entry, msg_list)):
-            direct_hits.append(info)
-            activated_indices.add(idx)
-
-    if use_recursion:
-        rec_buffers = [
-            entries[idx].get("content", "")
-            for idx in sorted(activated_indices)
-            if not entries[idx].get("prevent_recursion")
-        ]
-        hop = 0
-        while rec_buffers and hop < 3:
-            hop += 1
-            rec_text = "\n".join(rec_buffers)
-            rec_buffers = []
-            for idx, entry in enumerate(entries):
-                if idx in activated_indices or not entry.get("enabled", True) or entry.get("constant"):
-                    continue
-                if entry.get("exclude_recursion"):
-                    continue
-                entry_delay = int(entry.get("delay") or 0)
-                if entry_delay > effective_turns:
-                    continue
-                if _entry_matches_corpus(entry, rec_text):
-                    activated_indices.add(idx)
-                    tok = estimate_tokens(entry.get("content", ""))
-                    recursive_hits.append(_build_hit_info(idx, entry, tok, {"hop": hop}))
-                    if not entry.get("prevent_recursion"):
-                        rec_buffers.append(entry.get("content", ""))
-
-    # Resolve mutual exclusion for non-empty `group` across triggered hits
-    suppressed_by_group = []
-    grouped = {}
-    for hit in direct_hits + recursive_hits:
-        grp = str(hit.get("group") or "").strip()
-        if grp:
-            grouped.setdefault(grp, []).append(hit)
-
-    suppressed_indices = set()
-    for grp, members in grouped.items():
-        if len(members) <= 1:
-            continue
-        members_sorted = sorted(
-            members,
-            key=lambda h: (
-                -int(h.get("group_weight", 100)),
-                -int(entries[h["index"]].get("insertion_order", 100)),
-                h["index"],
-            ),
-        )
-        winner = members_sorted[0]
-        for loser in members_sorted[1:]:
-            suppressed_indices.add(loser["index"])
-            suppressed_by_group.append({
-                "index": loser["index"],
-                "comment": loser["comment"],
-                "group": grp,
-                "group_weight": loser["group_weight"],
-                "tokens": loser["tokens"],
-                "winner_index": winner["index"],
-                "winner_comment": winner["comment"],
-            })
-
-    if suppressed_indices:
-        direct_hits = [h for h in direct_hits if h["index"] not in suppressed_indices]
-        recursive_hits = [h for h in recursive_hits if h["index"] not in suppressed_indices]
-
-    false_triggers = []
-    if neg_list:
-        for idx, entry in enumerate(entries):
-            if not entry.get("enabled", True) or entry.get("constant") or entry.get("delay_until_recursion"):
-                continue
+        eligible[idx] = entry
+        if neg_list and not entry.get("constant") and not entry.get("delay_until_recursion"):
             if _entry_matches_corpus(entry, _entry_corpus(entry, neg_list)):
                 false_triggers.append({
                     "index": idx,
                     "comment": entry.get("comment") or f"条目 #{idx + 1}",
                     "matched_in": "negative_messages",
                 })
+
+    rec_text = ""
+    for hop in range(4 if use_recursion else 1):
+        candidates = []
+        for idx, entry in eligible.items():
+            if hop:
+                if entry.get("exclude_recursion") or not _entry_matches_corpus(entry, rec_text):
+                    continue
+            elif not entry.get("constant"):
+                if entry.get("delay_until_recursion") or not _entry_matches_corpus(entry, _entry_corpus(entry, msg_list)):
+                    continue
+            candidates.append(_build_hit_info(idx, entry))
+
+        # Resolve each group before any candidate can activate the next hop.
+        for hit in sorted(candidates, key=lambda h: (-h["group_weight"], -entries[h["index"]].get("insertion_order", 100), h["index"])):
+            group = hit["group"]
+            if group:
+                group_winners.setdefault(group, hit)
+
+        rec_buffers = []
+        for hit in candidates:
+            idx = hit["index"]
+            entry = eligible.pop(idx)
+            group = hit["group"]
+            winner = group_winners.get(group)
+            if winner and winner["index"] != idx:
+                suppressed_by_group.append({
+                    "index": idx,
+                    "comment": hit["comment"],
+                    "group": group,
+                    "group_weight": hit["group_weight"],
+                    "tokens": hit["tokens"],
+                    "winner_index": winner["index"],
+                    "winner_comment": winner["comment"],
+                })
+                continue
+            if not entry.get("prevent_recursion"):
+                rec_buffers.append(entry.get("content", ""))
+            if hop:
+                hit["hop"] = hop
+                recursive_hits.append(hit)
+                continue
+            (constant_hits if entry.get("constant") else direct_hits).append(hit)
+        if not rec_buffers:
+            break
+        rec_text = "\n".join(rec_buffers)
 
     const_tokens = sum(x["tokens"] for x in constant_hits)
     trig_tokens = sum(x["tokens"] for x in direct_hits) + sum(x["tokens"] for x in recursive_hits)
@@ -2134,9 +2117,9 @@ def compile_v2_and_v3_payloads(card, *, for_charx=False, extra_charx_assets=None
     dp = card.get("depth_prompt") or {"prompt": "", "depth": 4, "role": "system"}
     extensions = {
         **(card.get("extra_extensions") or {}),
-        "talkativeness": str(card.get("talkativeness") or "0.5"),
+        "talkativeness": card.get("talkativeness", "0.5"),
         "fav": bool(card.get("fav", False)),
-        "world": character_book["name"] if character_book else "",
+        "world": character_book["name"] if character_book else card.get("extra_extensions", {}).get("world", ""),
         "depth_prompt": {
             "prompt": str(dp.get("prompt") or ""),
             "depth": int(dp.get("depth", 4) if dp.get("depth") is not None else 4),
@@ -2175,7 +2158,7 @@ def compile_v2_and_v3_payloads(card, *, for_charx=False, extra_charx_assets=None
         "creatorcomment": card.get("creator_notes", ""),
         "avatar": "none",
         "chat": "",
-        "talkativeness": str(card.get("talkativeness") or "0.5"),
+        "talkativeness": card.get("talkativeness", "0.5"),
         "fav": bool(card.get("fav", False)),
         "tags": list(card.get("tags", [])),
         "spec": "chara_card_v2",
@@ -2193,6 +2176,7 @@ def compile_v2_and_v3_payloads(card, *, for_charx=False, extra_charx_assets=None
             "ext": "png",
         }
     ]
+    assets_list.extend(card.get("assets", []))
     if for_charx and extra_charx_assets:
         for aux in extra_charx_assets:
             zp = _sanitize_zip_rel_path(aux.get("zip_path"))
@@ -2207,6 +2191,7 @@ def compile_v2_and_v3_payloads(card, *, for_charx=False, extra_charx_assets=None
 
     v3_data = {
         **json.loads(json.dumps(shared_data)),
+        **{k: card[k] for k in CCV3_METADATA if k in card},
         "group_only_greetings": list(card.get("group_only_greetings", [])),
         "creation_date": created_ts,
         "modification_date": now_ts,
@@ -2223,7 +2208,7 @@ def compile_v2_and_v3_payloads(card, *, for_charx=False, extra_charx_assets=None
         "mes_example": card.get("mes_example", ""),
         "creatorcomment": card.get("creator_notes", ""),
         "avatar": "none",
-        "talkativeness": str(card.get("talkativeness") or "0.5"),
+        "talkativeness": card.get("talkativeness", "0.5"),
         "fav": bool(card.get("fav", False)),
         "tags": list(card.get("tags", [])),
         "data": v3_data,
@@ -3156,7 +3141,6 @@ def _collect_charx_extra_files(source_dir, card):
 def action_pack(params):
     source_dir = params.get("source_dir")
     if isinstance(params.get("card"), dict) and source_dir:
-        # Save latest in-memory studio edits first before compiling
         card = normalize_card_dict(params["card"])
         if not card.get("charx_assets") and (Path(source_dir) / "manifest.json").is_file():
             try:
@@ -3165,7 +3149,6 @@ def action_pack(params):
                     card["charx_assets"] = prev_m["charx_assets"]
             except Exception:
                 pass
-        write_source_project(source_dir, card)
     elif source_dir:
         card = read_source_project(source_dir)
     elif isinstance(params.get("card"), dict):
@@ -3173,14 +3156,31 @@ def action_pack(params):
     else:
         raise ValueError("pack 操作需要传入 source_dir 或 card 对象")
 
+    save_edits = source_dir and isinstance(params.get("card"), dict)
     if card.get("kind") == "worldbook":
-        return _pack_worldbook(params, card)
+        result = _pack_worldbook(params, card)
+        if result["ok"] and save_edits:
+            write_source_project(source_dir, card)
+        return result
 
     validation = validate_card_or_worldbook(card)
     if not validation["valid"]:
         return {"ok": False, "action": "pack", "error": "角色卡存在硬性结构错误，打包已中止", "validation": validation}
     if params.get("strict") is True and validation["warnings"]:
         return {"ok": False, "action": "pack", "error": "strict 模式下存在质检警告，请精修后重试", "validation": validation}
+
+    formats = params.get("formats")
+    if not isinstance(formats, list) or not formats:
+        formats = ["png", "json", "worldbook"]
+        if params.get("include_charx"):
+            formats.append("charx")
+    fmt_set = {str(f).strip().lower() for f in formats}
+
+    if not fmt_set.intersection({"png", "json", "charx"}):
+        if "worldbook" not in fmt_set:
+            return {"ok": False, "action": "pack", "error": "请选择有效的导出格式"}
+        if not card.get("lorebook_entries"):
+            return {"ok": False, "action": "pack", "error": "当前角色卡没有可导出的世界书条目", "artifacts": {}}
 
     if params.get("output_dir"):
         out_dir = Path(params["output_dir"]).resolve()
@@ -3189,16 +3189,6 @@ def action_pack(params):
     else:
         out_dir = Path.cwd().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    if source_dir:
-        register_studio_project(source_dir, card, output_dir=out_dir)
-
-    formats = params.get("formats")
-    if not isinstance(formats, list) or not formats:
-        formats = ["png", "json", "worldbook"]
-        if params.get("include_charx"):
-            formats.append("charx")
-    fmt_set = {str(f).strip().lower() for f in formats}
 
     needs_cover = bool({"png", "charx"} & fmt_set)
     png_cover_bytes = None
@@ -3246,6 +3236,11 @@ def action_pack(params):
             for rel_z, blob in extra_blobs.items():
                 zf.writestr(rel_z, blob)
         artifacts["charx"] = str(charx_out)
+
+    if save_edits:
+        write_source_project(source_dir, card)
+    if source_dir:
+        register_studio_project(source_dir, card, output_dir=out_dir)
 
     return {
         "ok": True,

@@ -393,6 +393,7 @@ const WAKE_SUPPRESSED_PHASES=new Set(['waiting_external','cooldown','interruptin
 const PENDING_EVENT_TTL_MS=24*3600000;
 const watchRegistry=new Map(); // watch_id -> record
 const tabPorts=new Map(); // tabId -> chrome.runtime.Port ('go-native-tab')
+const cardStudioPorts=new Set(); // standalone card-studio.html keepalive ports
 const portRpcControllers=new Map(); // tabId -> document-bound pending RPCs
 const activeDirectBrowserControllers=new Map();
 const pickedMediaByTab=new Map();
@@ -1681,7 +1682,7 @@ async function hydratePendingProgramApprovals(syncClear=false){
 void hydratePendingProgramApprovals();
 
 function hasActiveRunWork(){
-  return tabPorts.size>0||activeNativeCalls>0||activeWatchCount()>0||pendingProgramApprovals.size>0||cooldownTabs.size>0||tabDiscardGraceTimers.size>0||swarmTabs.size>0||pickedMediaByTab.size>0;
+  return tabPorts.size>0||cardStudioPorts.size>0||activeNativeCalls>0||activeWatchCount()>0||pendingProgramApprovals.size>0||cooldownTabs.size>0||tabDiscardGraceTimers.size>0||swarmTabs.size>0||pickedMediaByTab.size>0;
 }
 function syncRunKeepalive(){
   const need=hasActiveRunWork();
@@ -2346,7 +2347,7 @@ async function recoverEventPipe(message){
   })()]);
 }
 function helperRecoveryNeeded(){
-  return activeWatchCount()>0 || swarmTabs.size>0 || activeNativeCalls>0 ||
+  return activeWatchCount()>0 || swarmTabs.size>0 || cardStudioPorts.size>0 || activeNativeCalls>0 ||
     [...tabRunPhase.values()].some(phase=>phase&&!TERMINAL_RUN_PHASES.has(phase)) ||
     [...tabPorts.keys()].some(id=>!tabRunPhase.has(id));
 }
@@ -2696,6 +2697,24 @@ function rebindPortRpcs(tabId,port){
 }
 // Long-lived SW <-> Content port for active runs/watches (defeats Chromium 60s hidden-tab timer throttling).
 chrome.runtime?.onConnect?.addListener(port=>{
+  if(port?.name==='go-card-studio-tab'){
+    const csSender=port.sender;
+    if(csSender?.id!==chrome.runtime.id || csSender?.url?.split(/[?#]/,1)[0]!==chrome.runtime.getURL('card-studio.html'))return;
+    cardStudioPorts.add(port);
+    wakeHelperReconnectIfPaused();
+    syncRunKeepalive();
+    port.onMessage.addListener(msg=>{
+      if(msg?.type==='ping'){
+        try{port.postMessage({type:'pong',ts:Date.now()});}catch{}
+      }
+    });
+    port.onDisconnect.addListener(()=>{
+      void chrome.runtime.lastError;
+      cardStudioPorts.delete(port);
+      syncRunKeepalive();
+    });
+    return;
+  }
   if(port?.name!=='go-native-tab')return;
   const tabId=port.sender?.tab?.id;
   const sender=port.sender;
@@ -4634,7 +4653,7 @@ async function nativeOffice(request,signal) {
   catch(error) {
     if(!(error instanceof HelperDisconnected))throw error;
     const replayable=(REPLAYABLE_HELPER_OPS.has(request.operation)&&request.catalog_mode!=='release_scope') ||
-      (request.operation==='workspace_registry' && ['get','search_capsules','task_threads'].includes(request.action)) ||
+      (request.operation==='workspace_registry' && ['get','search_capsules','task_threads','card_studio_get_prefs','card_studio_list_projects','card_studio_agent_status','subagent_get_config'].includes(request.action)) ||
       (request.operation==='run_journal' && ['get','list_active','get_part','get_image','capsule_load'].includes(request.action)) ||
       (request.operation==='native_call' && !request.operation_id && !request.arguments?._stage_large_input &&
         !request.arguments?._spill_user_input && globalThis.GeminiOfficeProtocol?.pure({name:request.name,args:request.arguments})) ||
@@ -5158,13 +5177,15 @@ function handleRelayMessage(message,sender,respond,signal){
       return false;
     }
     const {type:_t,op:_o,...rest}=message;
-    const isLongOp=(op==='card_studio_generate' || op==='card_studio_skill' || op==='subagent_test_profile');
+    const isLongOp=(op==='card_studio_generate' || op==='card_studio_skill' || op==='subagent_test_profile' || op==='subagent_list_api_models');
+    startSwKeepalive();
     nativeOffice({
       ...rest,
       operation:'workspace_registry',
       action:op,
-      ...(isLongOp?{timeout_ms:240000}:{})
-    }).then(respond,err=>respond({ok:false,error:String(err?.message||err||'card_studio_host_error')}));
+      ...(isLongOp?{timeout_ms:HEAVY_HELPER_RPC_WIRE_TIMEOUT_MS}:{})
+    }).then(respond,err=>respond({ok:false,error:String(err?.message||err||'card_studio_host_error')}))
+      .finally(stopSwKeepalive);
     return true;
   }
   if (sender.id !== chrome.runtime.id || sender.frameId !== 0 || !sender.tab || !Number.isInteger(sender.tab.id) || typeof sender.url!=='string') return;

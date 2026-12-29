@@ -5,6 +5,8 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { appendFile, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { managedPython, resolveDirectPython } from '../office/read-worker.mjs';
@@ -85,14 +87,76 @@ function sanitizeUploadFilename(raw) {
 
 function stripReasoningBlocks(text) {
   let out = String(text || '')
-    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '')
-    .replace(/<thinking\b[^>]*>[\s\S]*?<\/thinking>/gi, '');
-  const unclosedIdx = out.search(/<think(?:ing)?\b[^>]*>/i);
+    .replace(/<(?:think|thinking|thought)\b[^>]*>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '');
+  const unclosedIdx = out.search(/<(?:think|thinking|thought)\b[^>]*>/i);
   if (unclosedIdx >= 0) {
     const before = out.slice(0, unclosedIdx).trim();
-    if (before.includes('{')) out = before;
+    if (before.includes('{')) {
+      out = before;
+    } else {
+      const after = out.slice(unclosedIdx);
+      const fenceIdx = after.search(/```(?:json)?\s*\{/i);
+      if (fenceIdx >= 0) out = after.slice(fenceIdx);
+    }
   }
   return out.trim();
+}
+
+function repairLooseJsonText(raw) {
+  const s = String(raw || '');
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inString = false;
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else if (ch.charCodeAt(0) < 0x20) {
+        out += '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0');
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inString = true;
+        out += ch;
+      } else if (ch === ',') {
+        let j = i + 1;
+        while (j < s.length && (s[j] === ' ' || s[j] === '\t' || s[j] === '\n' || s[j] === '\r')) j++;
+        if (s[j] === '}' || s[j] === ']') continue;
+        out += ch;
+      } else {
+        out += ch;
+      }
+    }
+  }
+  return out;
+}
+
+function tryParseJsonCandidate(raw) {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    try {
+      return JSON.parse(repairLooseJsonText(raw));
+    } catch {
+      return null;
+    }
+  }
 }
 
 function isPlainJsonObject(val) {
@@ -156,13 +220,11 @@ function extractJsonObject(rawText) {
     const block = match[1].trim();
     if (!block.includes('{')) continue;
     sawCandidate = true;
-    try {
-      const parsed = JSON.parse(block);
-      if (isPlainJsonObject(parsed)) {
-        if (typeof parsed.action === 'string') return parsed;
-        if (!fallbackObj) fallbackObj = parsed;
-      }
-    } catch {}
+    const parsed = tryParseJsonCandidate(block);
+    if (isPlainJsonObject(parsed)) {
+      if (typeof parsed.action === 'string') return parsed;
+      if (!fallbackObj) fallbackObj = parsed;
+    }
   }
 
   // 2. Scan balanced `{...}` top-level candidates across the FULL text (respects JSON
@@ -170,13 +232,11 @@ function extractJsonObject(rawText) {
   const balanced = extractBalancedJsonObjects(text);
   for (const frag of balanced) {
     sawCandidate = true;
-    try {
-      const parsed = JSON.parse(frag);
-      if (isPlainJsonObject(parsed)) {
-        if (typeof parsed.action === 'string') return parsed;
-        if (!fallbackObj) fallbackObj = parsed;
-      }
-    } catch {}
+    const parsed = tryParseJsonCandidate(frag);
+    if (isPlainJsonObject(parsed)) {
+      if (typeof parsed.action === 'string') return parsed;
+      if (!fallbackObj) fallbackObj = parsed;
+    }
   }
   if (fallbackObj) return fallbackObj;
   throw Error(sawCandidate ? '模型返回的 JSON 无法解析，请检查输出是否完整。' : '模型未返回制卡所需的 JSON 对象。');
@@ -198,7 +258,16 @@ const VALID_CONTENT_FORMATS = new Set(['auto', 'xml_yaml', 'xml_prose', 'markdow
 const VALID_NSFW_MODES = new Set(['auto', 'none', 'single_profile', 'dual_layer', 'modular_green']);
 const VALID_NSFW_REGISTERS = new Set(['auto', 'restrained', 'natural', 'intense']);
 const VALID_DETAIL_LEVELS = new Set(['auto', 'surgical', 'balanced', 'rich_deep']);
-const VALID_RICHNESS_MODULES = new Set(['online_phone', 'secret_peek', 'ensemble_pov', 'route_matrix', 'model_patch']);
+const RICHNESS_MODULES = {
+  online_phone: '线上手机/聊天界面',
+  secret_peek: '日记/备忘录/搜索彩蛋',
+  ensemble_pov: '群像侧面视角',
+  route_matrix: '开场路线矩阵与 creator_notes',
+  model_patch: '模型防崩补丁（Gemini/Claude/DeepSeek）',
+  character_drive: '人物动机与独立生活。给出与玩家无关的目标、时间冲突和选择代价，以及玩家不介入时的行动',
+  voice_fingerprint: '语言指纹。用同一件事写出面对熟人、陌生人和争执对象的三句不同台词，保留可辨认的句式习惯',
+  relationship_arc: '关系演变。按当前开场写出起点、转折证据、退回条件和下一次相遇的行为变化，保留未解决的矛盾'
+};
 const MVU_BUNDLE_DIALECTS = new Set(['mvu_zod', 'mvu_initvar', 'native_st_var', 'statusbar']);
 const GUIDE_ALLOWLIST = Object.freeze({
   'worldbook-ccv3': 'worldbook-ccv3.md',
@@ -251,7 +320,7 @@ function normalizeRichnessModules(raw) {
   const out = [];
   for (const item of raw) {
     const val = String(item || '').trim().toLowerCase();
-    if (VALID_RICHNESS_MODULES.has(val) && !seen.has(val)) {
+    if (Object.hasOwn(RICHNESS_MODULES, val) && !seen.has(val)) {
       seen.add(val);
       out.push(val);
     }
@@ -892,25 +961,20 @@ function buildModeDirective(opts, caps) {
     balanced: '篇幅策略=balanced：在保持原卡骨架前提下补齐关键行为动机、台词和世界书细节。',
     rich_deep: '篇幅策略=rich_deep（精品深写）：产出高密度散文、纯对白样例、正反对比与故事钩子；每轮可深入写透 2-3 个模块，避免浅层提纲或占位句。'
   };
-  const moduleLabels = {
-    online_phone: '线上手机/聊天界面',
-    secret_peek: '日记/备忘录/搜索彩蛋',
-    ensemble_pov: '群像侧面视角',
-    route_matrix: '开场路线矩阵与 creator_notes',
-    model_patch: '模型防崩补丁（Gemini/Claude/DeepSeek）'
-  };
-
   const lines = [
     `当前偏好：${loreNotes[effectiveLore] || loreNotes.auto}`,
     varNotes[effectiveVar] || varNotes.immersive,
     formatNotes[effectiveFormat] || formatNotes.auto,
     nsfwNotes[nsfwMode] || nsfwNotes.auto
   ];
-  if (nsfwMode !== 'none' && regNotes[nsfwRegister]) lines.push(regNotes[nsfwRegister]);
+  if (regNotes[nsfwRegister]) lines.push(regNotes[nsfwRegister]);
+  if (['single_profile', 'dual_layer', 'modular_green'].includes(nsfwMode)) {
+    lines.push('只为当前路线中明确成年的双方补写。分别依据具体事件判断熟悉、信任、吸引、依恋、承诺与未解冲突。描写尺度只影响措辞，不能解锁关系或代替当下意愿。给出主动邀请、暂缓或中止、次日相处的不同分支。');
+  }
   lines.push(detailNotes[detailLevel] || detailNotes.auto);
   if (richnessModules.length) {
     lines.push(
-      `已选丰富度模块：${richnessModules.map(m => `${m}(${moduleLabels[m] || m})`).join('、')}。请先调用 read_guide({guide:"card-and-worldbook-formats"})，按对应模板生成配套绿灯词条、局部正则或 creator_notes 说明。`
+      `已选丰富度模块：${richnessModules.map(m => `${m}(${RICHNESS_MODULES[m]})`).join('、')}。请先调用 read_guide({guide:"card-and-worldbook-formats"})，稳定动机写入人设，口吻写入对白示例，阶段事件按需写入世界书。遵守当前策略和卡片类型，只改与请求相关的部分。`
     );
   }
   return lines.join('\n');
@@ -1056,10 +1120,95 @@ function agentSources(card, args) {
   return { fields, documents, labels, opened, catalog, entryMetaMap, regexMap, scriptMap, depthPromptRaw, activeGreeting, spaceRemaining: space };
 }
 
+function resolveUniqueFind(original, findNorm) {
+  if (!findNorm || typeof findNorm !== 'string') return null;
+  if (original.includes(findNorm) && original.indexOf(findNorm) === original.lastIndexOf(findNorm)) {
+    return findNorm;
+  }
+  const trimmed = findNorm.trim();
+  if (trimmed.length >= 6 && original.includes(trimmed) && original.indexOf(trimmed) === original.lastIndexOf(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.length >= 8) {
+    const lines = trimmed.split('\n').map(l => l.replace(/[ \t]+$/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const rx = new RegExp(lines.join('[ \\t]*\\n'), 'g');
+    const matches = [...original.matchAll(rx)];
+    if (matches.length === 1) return matches[0][0];
+  }
+  return null;
+}
+
+function coalescePartialChanges(changes, source) {
+  const specialTargets = new Set([
+    'add_blue', 'add_green', 'add_lore', 'add_greeting',
+    'depth_prompt', 'add_regex', 'add_script', 'mvu_bundle'
+  ]);
+  const groups = new Map();
+  changes.forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const t = item.target;
+    if (typeof t !== 'string' || specialTargets.has(t) || t.startsWith('regex:') || t.startsWith('script:')) return;
+    if (!source.opened.has(t)) return;
+    if (t.startsWith('lore:') && item.meta && typeof item.meta === 'object') return;
+    if (typeof item.find !== 'string' || !item.find.trim() || typeof item.text !== 'string') return;
+    if (!groups.has(t)) groups.set(t, []);
+    groups.get(t).push(idx);
+  });
+
+  const mergedByFirstIdx = new Map();
+  const skipIndices = new Set();
+
+  for (const [target, indices] of groups.entries()) {
+    if (indices.length < 2) continue;
+    const original = normalizeNewlines(source.documents.get(target) ?? source.fields[target] ?? '');
+    const spans = [];
+    let ok = true;
+    for (const idx of indices) {
+      const item = changes[idx];
+      const findNorm = normalizeNewlines(item.find);
+      const matched = resolveUniqueFind(original, findNorm);
+      if (!matched) { ok = false; break; }
+      const start = original.indexOf(matched);
+      spans.push({ start, end: start + matched.length, text: normalizeNewlines(item.text), reason: String(item.reason || '').trim() });
+    }
+    if (!ok) continue;
+    spans.sort((a, b) => a.start - b.start);
+    for (let i = 1; i < spans.length; i++) {
+      if (spans[i].start < spans[i - 1].end) { ok = false; break; }
+    }
+    if (!ok) continue;
+
+    let mergedText = '';
+    let cursor = 0;
+    const reasons = [];
+    for (const sp of spans) {
+      mergedText += original.slice(cursor, sp.start) + sp.text;
+      cursor = sp.end;
+      if (sp.reason && !reasons.includes(sp.reason)) reasons.push(sp.reason);
+    }
+    mergedText += original.slice(cursor);
+    mergedByFirstIdx.set(indices[0], {
+      target,
+      title: source.labels[target],
+      text: mergedText,
+      reason: reasons.join('；')
+    });
+    for (let i = 1; i < indices.length; i++) skipIndices.add(indices[i]);
+  }
+
+  const out = [];
+  changes.forEach((item, idx) => {
+    if (skipIndices.has(idx)) return;
+    out.push(mergedByFirstIdx.has(idx) ? mergedByFirstIdx.get(idx) : item);
+  });
+  return out;
+}
+
 function prepareChanges(changes, source, bookOnly, options = {}) {
   if (!Array.isArray(changes)) throw Error('模型返回的修改列表格式不正确。');
   const loreStrategy = normalizeLoreStrategy(options.loreStrategy);
   const contentFormat = normalizeContentFormat(options.contentFormat);
+  const skippedWarnings = Array.isArray(options.skippedWarnings) ? options.skippedWarnings : null;
   const hasExistingConstPersona = Boolean(options.hasConstantLorePersona);
   const hasBatchPersonaLore = changes.some(item => {
     if (!item || typeof item !== 'object') return false;
@@ -1072,7 +1221,13 @@ function prepareChanges(changes, source, bookOnly, options = {}) {
   });
   const hasPersonaInWorldbook = hasExistingConstPersona || hasBatchPersonaLore;
   const used = new Set();
-  return changes.flatMap(item => {
+  const normalizedInput = coalescePartialChanges(changes, source);
+  let firstRecoverableError = null;
+  const recordRecoverable = err => {
+    if (!firstRecoverableError) firstRecoverableError = err;
+    if (skippedWarnings) skippedWarnings.push(err.message);
+  };
+  const validChanges = normalizedInput.flatMap(item => {
     if (!item || typeof item !== 'object') throw Error('修改项必须为对象。');
     const { target, text, find } = item;
     const reason = String(item.reason || '');
@@ -1276,7 +1431,10 @@ function prepareChanges(changes, source, bookOnly, options = {}) {
       }];
     }
 
-    if (!source.opened.has(target)) throw Error(`无法修改未读取的项目 ${target}，请先读取原文。`);
+    if (!source.opened.has(target)) {
+      recordRecoverable(Error(`无法修改未读取的项目 ${target}，请先读取原文。`));
+      return [];
+    }
     if (used.has(target)) throw Error(`${target} 有重复修改，请合并后再提案。`);
     used.add(target);
 
@@ -1294,9 +1452,15 @@ function prepareChanges(changes, source, bookOnly, options = {}) {
       if (typeof text === 'string' && text.trim()) {
         const findNorm = find !== undefined && find !== null ? normalizeNewlines(find) : '';
         const textNorm = normalizeNewlines(text);
-        before = find ? findNorm : original;
-        if (find && (typeof find !== 'string' || !original.includes(findNorm) || original.indexOf(findNorm) !== original.lastIndexOf(findNorm))) {
-          throw Error(`${source.labels[target]} 中找不到唯一对应的原文，已保留原稿。`);
+        if (find) {
+          const matchedFind = typeof find === 'string' ? resolveUniqueFind(original, findNorm) : null;
+          if (!matchedFind) {
+            recordRecoverable(Error(`${source.labels[target]} 中找不到唯一对应的原文，已保留原稿。`));
+            return [];
+          }
+          before = matchedFind;
+        } else {
+          before = original;
         }
         outText = textNorm;
         hasTextChange = before !== textNorm;
@@ -1328,13 +1492,20 @@ function prepareChanges(changes, source, bookOnly, options = {}) {
     const original = normalizeNewlines(source.documents.get(target) ?? source.fields[target] ?? '');
     const findNorm = find !== undefined && find !== null ? normalizeNewlines(find) : '';
     const textNorm = normalizeNewlines(text);
-    const before = find ? findNorm : original;
-    if (find && (typeof find !== 'string' || !original.includes(findNorm) || original.indexOf(findNorm) !== original.lastIndexOf(findNorm))) {
-      throw Error(`${source.labels[target]} 中找不到唯一对应的原文，已保留原稿。`);
+    let before = original;
+    if (find) {
+      const matchedFind = typeof find === 'string' ? resolveUniqueFind(original, findNorm) : null;
+      if (!matchedFind) {
+        recordRecoverable(Error(`${source.labels[target]} 中找不到唯一对应的原文，已保留原稿。`));
+        return [];
+      }
+      before = matchedFind;
     }
     if (before === textNorm) return [];
     return [{ target, title: source.labels[target], before, text: textNorm, partial: before !== original, reason }];
   });
+  if (!validChanges.length && firstRecoverableError) throw firstRecoverableError;
+  return validChanges;
 }
 
 export function createCardStudioController({
@@ -1581,7 +1752,7 @@ export function createCardStudioController({
       const timer = setTimeout(() => {
         timedOut = true;
         try { child.kill(); } catch {}
-      }, 60000);
+      }, 600000);
 
       child.stdout.on('data', chunk => outChunks.push(chunk));
       child.stderr.on('data', chunk => errChunks.push(chunk));
@@ -1592,7 +1763,7 @@ export function createCardStudioController({
       child.on('close', code => {
         clearTimeout(timer);
         if (timedOut) {
-          resolvePromise({ ok: false, error: '制卡脚本执行超时（60s）' });
+          resolvePromise({ ok: false, error: '制卡脚本执行超时（600s）' });
           return;
         }
         const stdout = Buffer.concat(outChunks).toString('utf8').trim();
@@ -1670,10 +1841,231 @@ export function createCardStudioController({
     return { ok: true, profile };
   }
 
-  async function callOpenAiCompatChat({ profile, messages, signal }) {
-    if (typeof fetchImpl !== 'function') {
-      throw Error('当前运行时不支持 fetch');
+  function extractContentText(rawContent) {
+    return Array.isArray(rawContent)
+      ? rawContent.map(part => (typeof part === 'string' ? part : (part?.text || ''))).join('')
+      : String(rawContent || '');
+  }
+
+  function finalizeModelResponse({ contentStr, finishReason, model, fallbackModel, apiError }) {
+    if (apiError) {
+      throw Error(`自定义 API 返回错误：${String(apiError?.message || JSON.stringify(apiError)).slice(0, 280)}`);
     }
+    if (finishReason === 'content_filter') {
+      throw Error('模型输出被接口安全策略拦截 (content_filter)，请调整措辞或前置预设。');
+    }
+    const cleaned = stripReasoningBlocks(contentStr);
+    if (finishReason === 'length') {
+      let parsedComplete = false;
+      try {
+        extractJsonObject(cleaned);
+        parsedComplete = true;
+      } catch {}
+      if (!parsedComplete) {
+        throw Error('模型输出达到上限，请调高最大输出 Tokens 或分段改稿。');
+      }
+    }
+    if (!String(contentStr || '').trim()) {
+      throw Error('自定义 API 返回内容为空，请检查模型或前置预设配置。');
+    }
+    return { cleaned, model: model || fallbackModel };
+  }
+
+  function requestOpenAiViaNodeHttp({ endpoint, headers, bodyPayload, timeoutSec, fallbackModel, signal, onProgress }) {
+    return new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
+      const done = (err, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+        if (err) rejectPromise(err);
+        else resolvePromise(value);
+      };
+
+      let targetUrl;
+      try {
+        targetUrl = new URL(endpoint);
+      } catch {
+        done(Error(`自定义 API 地址无效：${endpoint}`));
+        return;
+      }
+      const transport = targetUrl.protocol === 'https:' ? https : http;
+      const payloadBuf = Buffer.from(JSON.stringify(bodyPayload), 'utf8');
+      const reqHeaders = {
+        ...headers,
+        accept: 'text/event-stream, application/json',
+        connection: 'keep-alive',
+        'content-length': payloadBuf.length
+      };
+
+      let timedOut = false;
+      let req = null;
+      const onAbort = () => {
+        try { req?.destroy(); } catch {}
+        done(signal?.reason || Error('已停止本轮生成。'));
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try { req?.destroy(); } catch {}
+        done(Error(`自定义模型在 ${timeoutSec} 秒内没有返回结果。`));
+      }, timeoutSec * 1000);
+
+      req = transport.request(targetUrl, { method: 'POST', headers: reqHeaders }, res => {
+        const statusCode = Number(res.statusCode) || 0;
+        const contentType = String(res.headers['content-type'] || '').toLowerCase();
+        res.setEncoding('utf8');
+
+        if (statusCode < 200 || statusCode >= 300) {
+          let errBody = '';
+          res.on('data', chunk => { if (errBody.length < 2000) errBody += chunk; });
+          res.on('end', () => done(Error(`自定义 API 返回 HTTP ${statusCode}：${errBody.slice(0, 280)}`)));
+          res.on('error', err => done(Error(`读取自定义 API 错误响应失败：${err?.code || ''} ${err?.message || err}`.trim())));
+          return;
+        }
+
+        let mode = contentType.includes('text/event-stream')
+          ? 'sse'
+          : (contentType.includes('application/json') ? 'json' : 'detect');
+        let rawAcc = '';
+        let lineBuf = '';
+        let contentAcc = '';
+        let streamModel = fallbackModel;
+        let finishReason = '';
+        let streamError = null;
+        let lastProgressAt = 0;
+
+        const emitProgress = force => {
+          if (typeof onProgress !== 'function') return;
+          const now = Date.now();
+          if (force || now - lastProgressAt >= 400) {
+            lastProgressAt = now;
+            try { onProgress({ chars: contentAcc.length }); } catch {}
+          }
+        };
+
+        const processSseLine = line => {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith(':')) return;
+          if (!trimmed.startsWith('data:')) return;
+          const dataStr = trimmed.slice(5).trim();
+          if (!dataStr || dataStr === '[DONE]') return;
+          let evt = null;
+          try {
+            evt = JSON.parse(dataStr);
+          } catch {
+            return;
+          }
+          if (!evt || typeof evt !== 'object') return;
+          if (evt.error) {
+            streamError = evt.error;
+            return;
+          }
+          if (evt.model) streamModel = evt.model;
+          const choice = evt.choices?.[0];
+          if (choice?.finish_reason) finishReason = choice.finish_reason;
+          const deltaRaw = choice?.delta?.content ?? choice?.message?.content;
+          if (deltaRaw !== undefined && deltaRaw !== null) {
+            const piece = extractContentText(deltaRaw);
+            if (piece) {
+              contentAcc += piece;
+              emitProgress(false);
+            }
+          }
+        };
+
+        const consumeSseChunk = chunk => {
+          lineBuf += chunk;
+          const lines = lineBuf.split(/\r?\n/);
+          lineBuf = lines.pop() ?? '';
+          for (const line of lines) processSseLine(line);
+        };
+
+        res.on('data', chunk => {
+          if (mode === 'detect') {
+            rawAcc += chunk;
+            const probe = rawAcc.trimStart();
+            if (!probe) return;
+            if (probe.startsWith('data:') || probe.startsWith(':')) {
+              mode = 'sse';
+              const buffered = rawAcc;
+              rawAcc = '';
+              consumeSseChunk(buffered);
+            } else if (probe.startsWith('{') || probe.startsWith('[')) {
+              mode = 'json';
+            }
+            return;
+          }
+          if (mode === 'sse') {
+            consumeSseChunk(chunk);
+          } else {
+            rawAcc += chunk;
+          }
+        });
+
+        res.on('end', () => {
+          try {
+            if (mode === 'sse') {
+              if (lineBuf.trim()) processSseLine(lineBuf);
+              emitProgress(true);
+              done(null, finalizeModelResponse({
+                contentStr: contentAcc,
+                finishReason,
+                model: streamModel,
+                fallbackModel,
+                apiError: streamError
+              }));
+              return;
+            }
+            let data = null;
+            try {
+              data = JSON.parse(rawAcc);
+            } catch {
+              throw Error(`自定义 API 返回了非 JSON 响应：${rawAcc.slice(0, 200)}`);
+            }
+            done(null, finalizeModelResponse({
+              contentStr: extractContentText(data?.choices?.[0]?.message?.content),
+              finishReason: data?.choices?.[0]?.finish_reason || '',
+              model: data?.model || fallbackModel,
+              fallbackModel,
+              apiError: data?.error || null
+            }));
+          } catch (err) {
+            done(err);
+          }
+        });
+
+        res.on('error', err => {
+          if (signal?.aborted) return;
+          if (timedOut) return;
+          const code = err?.code || err?.cause?.code || '';
+          done(Error(`自定义 API 响应中断${code ? ` (${code})` : ''}：${err?.message || err}`));
+        });
+      });
+
+      req.on('socket', socket => {
+        try { socket.setKeepAlive(true, 15000); } catch {}
+      });
+
+      req.on('error', err => {
+        if (signal?.aborted) return;
+        if (timedOut) return;
+        const code = err?.code || err?.cause?.code || '';
+        const targetLabel = `${targetUrl.host}${targetUrl.pathname}`;
+        done(Error(`连接自定义 API 失败 (${targetLabel}${code ? ` · ${code}` : ''})：${err?.message || err}`));
+      });
+
+      req.end(payloadBuf);
+    });
+  }
+
+  async function callOpenAiCompatChat({ profile, messages, signal, onProgress }) {
     const cleanBase = String(profile.base_url || '').trim().replace(/\/+$/, '');
     const endpoint = /\/chat\/completions$/i.test(cleanBase)
       ? cleanBase
@@ -1693,7 +2085,25 @@ export function createCardStudioController({
       bodyPayload.temperature = Number(profile.temperature);
     }
 
-    const timeoutSec = Math.max(20, Math.min(300, Number(profile.timeout_seconds) || 150));
+    const rawTimeout = Number(profile.timeout_seconds);
+    const timeoutSec = Math.max(30, Math.min(1800, (Number.isFinite(rawTimeout) && rawTimeout > 0) ? rawTimeout : 600));
+
+    // Real runtime uses node:http / node:https to bypass Node v24 undici's hardcoded 300s headers/body timeout and support SSE streaming.
+    if (!fetchImpl || fetchImpl === globalThis.fetch) {
+      return requestOpenAiViaNodeHttp({
+        endpoint,
+        headers,
+        bodyPayload: { ...bodyPayload, stream: profile.stream !== false },
+        timeoutSec,
+        fallbackModel: profile.model,
+        signal,
+        onProgress
+      });
+    }
+
+    if (typeof fetchImpl !== 'function') {
+      throw Error('当前运行时不支持 fetch');
+    }
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeoutSec * 1000);
     try {
@@ -1713,18 +2123,13 @@ export function createCardStudioController({
       } catch {
         throw Error(`自定义 API 返回了非 JSON 响应：${text.slice(0, 200)}`);
       }
-      if (data.choices?.[0]?.finish_reason === 'length') throw Error('模型输出达到上限，请调高最大输出 Tokens 或分段改稿。');
-      const rawContent = data?.choices?.[0]?.message?.content;
-      const contentStr = Array.isArray(rawContent)
-        ? rawContent.map(part => (typeof part === 'string' ? part : (part?.text || ''))).join('')
-        : String(rawContent || '');
-      if (!contentStr.trim()) {
-        throw Error('自定义 API 返回内容为空，请检查模型或前置预设配置。');
-      }
-      return {
-        cleaned: stripReasoningBlocks(contentStr),
+      return finalizeModelResponse({
+        contentStr: extractContentText(data?.choices?.[0]?.message?.content),
+        finishReason: data?.choices?.[0]?.finish_reason || '',
         model: data?.model || profile.model,
-      };
+        fallbackModel: profile.model,
+        apiError: data?.error || null
+      });
     } catch (error) {
       if (signal?.aborted) throw signal.reason || Error('已停止本轮生成。');
       if (ctl.signal.aborted) throw Error(`自定义模型在 ${timeoutSec} 秒内没有返回结果。`);
@@ -1743,7 +2148,7 @@ export function createCardStudioController({
     const varDialect = normalizeVarDialect(args.var_dialect);
     const contentFormat = normalizeContentFormat(args.content_format);
     const nsfwMode = normalizeNsfwMode(args.nsfw_mode);
-    const nsfwRegister = normalizeNsfwRegister(args.nsfw_register);
+    const nsfwRegister = nsfwMode === 'none' ? 'auto' : normalizeNsfwRegister(args.nsfw_register);
     const detailLevel = normalizeDetailLevel(args.detail_level);
     const richnessModules = normalizeRichnessModules(args.richness_modules);
     const caps = detectCardCapabilities(card);
@@ -1823,7 +2228,7 @@ export function createCardStudioController({
       ask: '只读分析。给出可核对的原文依据，不生成提案。',
       play: '只读试演。按当前选中的开场、命中绿灯与设定，用角色的口吻直接接戏；若启用了变量或状态栏体系，按约定格式在末尾输出对应标签。不要解释、点评或生成提案。',
       edit: '协作制卡。按需提出具体可应用的修改，提案不会直接保存。'
-    }[args.mode];
+    }[args.mode] + '\n请严格遵守动作规约，每轮仅输出一个合法 JSON 对象（字符串内换行须转义为 \\n）。';
     const directive = buildModeDirective({
       loreStrategy,
       varDialect,
@@ -1865,41 +2270,99 @@ export function createCardStudioController({
       } : {}),
       request: args.message
     };
+    const normalizedHistory = args.history.map(({ role, content }) => {
+      if (role === 'assistant') {
+        const text = String(content ?? '');
+        if (args.mode !== 'play' && !text.trim().startsWith('{')) {
+          return { role: 'assistant', content: JSON.stringify({ action: 'finish', answer: text }) };
+        }
+        return { role: 'assistant', content: text };
+      }
+      return { role: 'user', content };
+    });
     const messages = [
       { role: 'system', content: [prefix, AGENT_PROMPT, directive, mode].filter(Boolean).join('\n\n') },
-      ...args.history.map(({ role, content }) => ({ role: role === 'assistant' ? 'assistant' : 'user', content })),
+      ...normalizedHistory,
       { role: 'user', content: JSON.stringify(userPayload) }
     ];
+    const useLiveRecovery = !fetchImpl || fetchImpl === globalThis.fetch;
     const maxTurns = args.mode === 'edit' ? 10 : 8;
+    const buildFinishResult = (step, resModel) => {
+      const skippedWarnings = [];
+      const changes = args.mode === 'edit'
+        ? prepareChanges(step.changes || [], source, card.kind === 'worldbook', {
+          loreStrategy,
+          contentFormat,
+          hasConstantLorePersona,
+          skippedWarnings
+        })
+        : [];
+      if (!step.answer?.trim() && !changes.length) throw Error('模型没有给出答复或修改。');
+      let answer = stripReasoningBlocks(step.answer || '请审阅右侧的修改。');
+      if (skippedWarnings.length) {
+        answer += `\n\n（注：已自动跳过 ${skippedWarnings.length} 项未匹配原文或未读的提案：${skippedWarnings.join('；')}）`;
+      }
+      const var_preview = args.mode === 'play'
+        ? extractVarPreview(answer, activeVars, effectiveVarDialect)
+        : null;
+      return {
+        answer,
+        changes,
+        export: args.mode === 'edit' && step.export === true,
+        model: resModel,
+        prefix_applied: Boolean(prefix),
+        sources: [...source.opened].filter(id => source.documents.has(id) || source.fields[id]).map(id => source.labels[id]),
+        ...(args.mode === 'play' ? { activated: playActivated, ...(var_preview ? { var_preview } : {}) } : {})
+      };
+    };
     job.steps.push(`已读取 ${Object.values(source.fields).filter(Boolean).length} 项原文，索引 ${source.catalog.length} 项素材`);
     for (let turn = 1; turn <= maxTurns; turn++) {
       signal.throwIfAborted();
       job.stage = `第 ${turn} 步 · 等待 ${profile.model}`;
-      const res = await callOpenAiCompatChat({ profile, messages, signal });
+      const res = await callOpenAiCompatChat({
+        profile,
+        messages,
+        signal,
+        onProgress: ({ chars }) => {
+          job.stage = `第 ${turn} 步 · ${profile.model} 生成中（${chars} 字）`;
+        }
+      });
       signal.throwIfAborted();
-      const step = extractJsonObject(res.cleaned);
+      let step;
+      try {
+        step = extractJsonObject(res.cleaned);
+      } catch (parseErr) {
+        if ((args.mode === 'ask' || args.mode === 'play') &&
+            parseErr.message === '模型未返回制卡所需的 JSON 对象。' &&
+            res.cleaned.trim()) {
+          step = { action: 'finish', answer: res.cleaned.trim() };
+        } else if (useLiveRecovery && turn < maxTurns) {
+          job.stage = `第 ${turn} 步 · 格式修正重试`;
+          job.steps.push(`第 ${turn} 步输出 JSON 无法解析，已提示模型修正`);
+          messages.push(
+            { role: 'assistant', content: res.cleaned.slice(0, 8000) },
+            { role: 'user', content: `你的上一条回复未能解析为合法 JSON 对象（错误：${parseErr.message}）。请只返回一个严格合法的 JSON 对象，字符串内的换行必须转义为 \\n，双引号必须转义为 \\"。${turn === maxTurns - 1 ? '这是最后一步，请直接用 {"action":"finish","answer":"...","changes":[...]} 返回结果。' : ''}` }
+          );
+          continue;
+        } else {
+          throw parseErr;
+        }
+      }
       if (step.action === 'finish') {
-        const changes = args.mode === 'edit'
-          ? prepareChanges(step.changes || [], source, card.kind === 'worldbook', {
-            loreStrategy,
-            contentFormat,
-            hasConstantLorePersona
-          })
-          : [];
-        if (!step.answer?.trim() && !changes.length) throw Error('模型没有给出答复或修改。');
-        const answer = stripReasoningBlocks(step.answer || '请审阅右侧的修改。');
-        const var_preview = args.mode === 'play'
-          ? extractVarPreview(answer, activeVars, effectiveVarDialect)
-          : null;
-        return {
-          answer,
-          changes,
-          export: args.mode === 'edit' && step.export === true,
-          model: res.model,
-          prefix_applied: Boolean(prefix),
-          sources: [...source.opened].filter(id => source.documents.has(id) || source.fields[id]).map(id => source.labels[id]),
-          ...(args.mode === 'play' ? { activated: playActivated, ...(var_preview ? { var_preview } : {}) } : {})
-        };
+        try {
+          return buildFinishResult(step, res.model);
+        } catch (finishErr) {
+          if (useLiveRecovery && turn < maxTurns) {
+            job.stage = `第 ${turn} 步 · 提案校验修正`;
+            job.steps.push(`第 ${turn} 步提案校验未通过，已退回模型修正`);
+            messages.push(
+              { role: 'assistant', content: res.cleaned.slice(0, 12000) },
+              { role: 'user', content: `你的 finish 提案校验未通过（原因：${finishErr.message}）。请按提示修正后重新返回 {"action":"finish",...}。` }
+            );
+            continue;
+          }
+          throw finishErr;
+        }
       }
       const tools = {
         read() {
@@ -1919,6 +2382,10 @@ export function createCardStudioController({
           const fileName = Object.hasOwn(GUIDE_ALLOWLIST, key) ? GUIDE_ALLOWLIST[key] : '';
           if (!fileName) {
             throw Error(`不支持的参考手册：${key || '(空)'}。仅允许：${Object.keys(GUIDE_ALLOWLIST).join('、')}`);
+          }
+          if (nsfwMode === 'none' && key === 'nsfw-intimate-format') {
+            job.steps.push('清水模式已跳过成年亲密手册');
+            return { guide: key, skipped: true, reason: '本轮仅写全年龄内容，请继续处理日常剧情。' };
           }
           const refPath = resolve(dirname(resolveSkillScriptPath()), '..', 'references', fileName);
           if (!existsSync(refPath)) throw Error(`未找到参考手册文件：${fileName}`);
@@ -2003,12 +2470,60 @@ export function createCardStudioController({
           return { errors: report.errors, warnings: report.warnings, advisories: report.advisories, tokens: report.token_report };
         }
       };
-      if (!Object.hasOwn(tools, step.action)) throw Error('模型给出了无法识别的制卡动作。');
+      if (!Object.hasOwn(tools, step.action)) {
+        if (useLiveRecovery && turn < maxTurns) {
+          job.steps.push(`未知动作「${String(step.action || '')}」，已提示模型修正`);
+          messages.push(
+            { role: 'assistant', content: res.cleaned },
+            { role: 'user', content: JSON.stringify({ tool: String(step.action || ''), error: `不支持的动作，仅允许：${Object.keys(tools).join('、')}、finish` }) }
+          );
+          continue;
+        }
+        throw Error('模型给出了无法识别的制卡动作。');
+      }
       job.stage = '正在检查本地素材';
-      const result = await tools[step.action]();
+      let result;
+      try {
+        result = await tools[step.action]();
+      } catch (toolErr) {
+        if (signal.aborted) throw toolErr;
+        if (useLiveRecovery && turn < maxTurns) {
+          job.steps.push(`工具 ${step.action} 报错，已交回模型修正`);
+          messages.push(
+            { role: 'assistant', content: res.cleaned },
+            { role: 'user', content: JSON.stringify({ tool: step.action, error: String(toolErr?.message || toolErr) }) }
+          );
+          continue;
+        }
+        throw toolErr;
+      }
       signal.throwIfAborted();
       messages.push({ role: 'assistant', content: res.cleaned }, { role: 'user', content: JSON.stringify({ tool: step.action, result }) });
       if (turn === maxTurns - 1) messages.push({ role: 'user', content: '这是最后一步，请根据已读内容用 finish 给出结果。' });
+    }
+    if (useLiveRecovery) {
+      signal.throwIfAborted();
+      job.stage = `收尾汇总 · 等待 ${profile.model}`;
+      messages.push({ role: 'user', content: '已达到步数上限，不要再调用工具。请立即基于已读内容仅返回一个 {"action":"finish","answer":"...","changes":[...]} 对象。' });
+      const wrapRes = await callOpenAiCompatChat({
+        profile,
+        messages,
+        signal,
+        onProgress: ({ chars }) => {
+          job.stage = `收尾汇总 · ${profile.model} 生成中（${chars} 字）`;
+        }
+      });
+      signal.throwIfAborted();
+      try {
+        const wrapStep = extractJsonObject(wrapRes.cleaned);
+        if (wrapStep.action === 'finish' || wrapStep.answer || Array.isArray(wrapStep.changes)) {
+          return buildFinishResult(wrapStep, wrapRes.model);
+        }
+      } catch (wrapErr) {
+        if ((args.mode === 'ask' || args.mode === 'play') && wrapRes.cleaned.trim()) {
+          return buildFinishResult({ action: 'finish', answer: wrapRes.cleaned.trim(), changes: [] }, wrapRes.model);
+        }
+      }
     }
     throw Error(`本轮已达到 ${maxTurns} 步，尚未形成结果。可缩小范围继续。`);
   }
@@ -2071,6 +2586,7 @@ export function createCardStudioController({
     handleUploadChunk,
     runSkillScript,
     handleGenerate,
-    handleControl
+    handleControl,
+    hasActiveJobs: () => [...jobs.values()].some(j => !j.result && !j.error) || uploadSessions.size > 0
   };
 }
