@@ -1793,6 +1793,17 @@ globalThis.GeminiOfficeProtocol=(()=>{
         'desktop-commander.read_multiple_files','get_tool_schema'].includes(name))return !a.release&&!a.save_path;
     return pure(call,catalog);
   }
+  function isReadOnlyProjectContextArgs(a={}){
+    const act=String(a?.action||a?.mode||'').toLowerCase();
+    if(!['save_skill','delete_skill','run_skill','save_rule','delete_rule','append_memory'].includes(act))return true;
+    if(act==='run_skill'){
+      const slug=String(a?.slug||a?.skill||a?.name||'').trim().toLowerCase();
+      const isStSkill=slug==='sillytavern-card'||slug.endsWith('/sillytavern-card')||slug.endsWith('/sillytavern-card/skill.md');
+      const subAct=String(a?.params?.action||'').trim().toLowerCase();
+      if(isStSkill&&['validate','scan_cliches','simulate','list_projects'].includes(subAct))return true;
+    }
+    return false;
+  }
   function pure(call,catalog){
     if(!call||typeof call!=='object')return false;
     const resolved=resolveToolAlias(call.name,call.args||{});
@@ -1800,7 +1811,7 @@ globalThis.GeminiOfficeProtocol=(()=>{
     const a=resolved.args||call.args||{};
     if(EXTERNAL_TOOL_RE.test(name))return catalogTool(catalog,name)?.scheduling?.readOnly===true;
     if(name==='office.verify')return isObservationVerify(a);
-    if(name==='office.project_context')return !['save_skill','delete_skill','run_skill','save_rule','delete_rule','append_memory'].includes(String(a.action||a.mode||'').toLowerCase());
+    if(name==='office.project_context')return isReadOnlyProjectContextArgs(a);
     if(['office.inspect_many','office.status','office.tool_help','office.recent_files','office.read_spill','office.lookup_records','office.ask_user','office.runtime_status'].includes(name))return true;
     if(name==='office.inspect')return String(a.mode||'').toLowerCase()!=='extract_to_file'&&!a.output_to_file&&!a.output_path;
     if(name==='office.query')return !a.output_to_file;
@@ -4151,6 +4162,7 @@ globalThis.GeminiOfficeProtocol=(()=>{
     const ctx=globalThis.GeminiOfficeSwarmClient?.getSwarmContext?.();
     const board=call?.name==='office.swarm';
     const ownBoard=board&&ownSwarmBoardCall(ctx,call.args);
+    if(ownBoard)return true;
     if(board&&ctx&&(ctx.workspace_mode==='inherit'||owner?.grant?.reviewOnly)&&!ownBoard)return false;
     if(typeof call!=='string' && owner?.grant?.reviewOnly && !ownBoard && !readOnlyCall(call,catalog))return false;
     if(typeof call!=='string' && owner?.grant?.explainOnly)return false;
@@ -4446,9 +4458,10 @@ globalThis.GeminiOfficeProtocol=(()=>{
   function readIntentScope(text,write,explainOnly,continuedScope){
     const workspace=globalThis.GeminiOfficeSwarmClient?.getSwarmContext?.()?.workspace_mode;
     if(workspace==='inherit')return {reviewOnly:true,readOnlyPrompt:true};
+    const writableWorker=workspace==='lease'||workspace==='worktree';
+    if(writableWorker)return {reviewOnly:false,readOnlyPrompt:false,resumeWrite:true};
     if(continuedScope)return continuedScope;
     const words=workerTaskText(text).replace(quotedIntent,' ');
-    const writableWorker=workspace==='lease'||workspace==='worktree';
     const review=REVIEW_ONLY.test(words)||!writableWorker&&/(?:只读|\bread[- ]only\b)/iu.test(words);
     const resumeWrite=!explainOnly&&currentWriteInstructions(words).some(sentence=>RESUME_WRITES.test(sentence));
     const reviewOnly=!explainOnly&&(NO_FILE_CHANGES.test(words)||!write&&!resumeWrite&&review);
@@ -4505,8 +4518,10 @@ globalThis.GeminiOfficeProtocol=(()=>{
     const urls=[...text.matchAll(/https?:\/\/[^\s<>"'‘’“”「」\x60，。；、！？]+/gi)].map(m=>proseResource(m[0])).filter(Boolean);
     const targetProject=text.match(/(?:放到|存到|保存到|放在|写入|存入)\s*[「“"]([a-z]:[\\/][^」”"\r\n]+)[」”"]\s*(?:这个|该)?(?:项目)?(?:文件夹|目录)/iu)?.[1];
     const comparison=text.match(/剪贴板.{0,24}?(?:等于|是否为|是不是|比对)[\s「“"]+([^」”"\r\n]{1,4000})[」”"]/u);
-    const explicitOnly=toolRestriction(text,tools);
-    const explainOnly=instructionsOnly(text);
+    const activeSwarmCtx=globalThis.GeminiOfficeSwarmClient?.getSwarmContext?.();
+    const isWorkerEnvelope=Boolean(activeSwarmCtx?.swarm_id && text.startsWith('【Swarm Worker 任务简报】'));
+    const explicitOnly=isWorkerEnvelope?'':toolRestriction(text,tools);
+    const explainOnly=isWorkerEnvelope?false:instructionsOnly(text);
     const write=requestsOutputWrite(text);
     const {reviewOnly,readOnlyPrompt}=readIntentScope(text,write,explainOnly,continuedScope);
     const projectOnly=/(?:只|仅)(?:能|允许|限)?(?:在|操作|访问|读取|修改|写入|处理)?(?:本|当前|这个|已绑定)(?:的)?(?:项目|工作区)(?:内|中|里|下)|\b(?:only (?:in|within|inside) (?:the |this )?(?:bound |current )?(?:project|workspace)|(?:within|inside) (?:the |this )?(?:bound |current )?(?:project|workspace) only)\b/iu.test(text);
@@ -4835,7 +4850,7 @@ globalThis.GeminiOfficeProtocol=(()=>{
     awaitingApprovedResult,matchesProgramApproval,
     packCheckpoint,unpackCheckpoint,TURN_TOKEN_RE,RECEIPT_ANCHOR_TOKEN_PATTERN,DEFAULT_PROTOCOL_FLAGS,isProtocolV2BlocksEnabled,generateTurnToken,stripReceiptAnchors,
     nearTokenMatch,isToolCallText,singleCallBlock,
-    normalizeToolViewMode,resolveToolAlias,normalizeToolName,gitOperation,isReadOnlyGitArgs,READ_ONLY_GIT_MODES,READONLY_HELPER_ACTIONS,
+    normalizeToolViewMode,resolveToolAlias,normalizeToolName,gitOperation,isReadOnlyGitArgs,isReadOnlyProjectContextArgs,READ_ONLY_GIT_MODES,READONLY_HELPER_ACTIONS,
     packets,malformedPacket,inspectMalformedPacket,extractTruncatedCodeCandidate,parseShorthandCalls,unsubmittedTools,
     parsePacketObject,repairJsonStringsAndCommas,hasClosedJsonFence,
     mutationKey,mergeMutations,receiptState,needsExplicitCheck,isObservationVerify,readOnlyCall,pure,fileWritePaths,disjointWriteInfo,schedulingRequest,scheduleWave,dependencyError,materializeCall,checkedReferenceTargets,referenceFields,signature,guide,guideDelta,catalogSnapshot,catalogDelta,callExample,

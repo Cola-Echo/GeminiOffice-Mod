@@ -200,16 +200,20 @@ const DEFAULT_ROLE_TOOLS = Object.freeze({
   extract: [
     'office.files', 'office.inspect', 'office.inspect_many', 'office.query',
     'office.web_fetch', 'office.lookup_records', 'office.resolve_record',
-    'office.deliver', 'office.fill_template', 'office.python_script', 'office.read_spill'
+    'office.deliver', 'office.fill_template', 'office.python_script',
+    'office.project_context', 'office.read_spill', 'office.tool_help'
   ],
   verify: [
-    'office.files', 'office.web_fetch', 'office.code_context', 'office.code_check', 'office.verify',
-    'office.git', 'office.exec_pty', 'office.write_stdin', 'office.query', 'office.python_script', 'office.read_spill'
+    'office.files', 'office.inspect', 'office.web_fetch', 'office.code_context',
+    'office.code_check', 'office.verify', 'office.git', 'office.exec_pty',
+    'office.write_stdin', 'office.query', 'office.python_script',
+    'office.project_context', 'office.read_spill', 'office.tool_help'
   ],
   code: [
-    'office.files', 'office.web_fetch', 'office.code_context', 'office.code_patch', 'office.apply_patch',
-    'office.code_check', 'office.verify', 'office.git', 'office.exec_pty', 'office.write_stdin',
-    'office.python_script', 'office.read_spill'
+    'office.files', 'office.inspect', 'office.web_fetch', 'office.code_context',
+    'office.code_patch', 'office.apply_patch', 'office.code_check', 'office.verify',
+    'office.git', 'office.exec_pty', 'office.write_stdin', 'office.python_script',
+    'office.project_context', 'office.read_spill', 'office.tool_help'
   ],
   executor: [
     'office.files', 'office.inspect', 'office.inspect_many', 'office.query',
@@ -217,13 +221,83 @@ const DEFAULT_ROLE_TOOLS = Object.freeze({
     'office.publish', 'office.open_output', 'office.web_fetch', 'office.code_context',
     'office.code_patch', 'office.apply_patch', 'office.code_check', 'office.verify',
     'office.git', 'office.exec_pty', 'office.write_stdin', 'office.python_script',
-    'office.project_context', 'office.plan', 'office.browser', 'office.read_spill'
+    'office.project_context', 'office.plan', 'office.browser', 'office.read_spill', 'office.tool_help'
   ],
   custom: [
     'office.files', 'office.inspect', 'office.query', 'office.web_fetch',
-    'office.python_script', 'office.code_context', 'office.project_context', 'office.browser'
+    'office.python_script', 'office.code_context', 'office.project_context',
+    'office.browser', 'office.read_spill', 'office.tool_help'
   ]
 });
+
+const SUBAGENT_TOOL_ALIAS_MAP = Object.freeze({
+  fs: ['office.files'],
+  files: ['office.files'],
+  patch: ['office.apply_patch'],
+  edit: ['office.apply_patch'],
+  apply_patch: ['office.apply_patch'],
+  code_patch: ['office.code_patch'],
+  shell: ['office.exec_pty'],
+  bash: ['office.exec_pty'],
+  terminal: ['office.exec_pty'],
+  exec_pty: ['office.exec_pty'],
+  write_stdin: ['office.write_stdin'],
+  py: ['office.python_script'],
+  python: ['office.python_script'],
+  python_script: ['office.python_script'],
+  git: ['office.git'],
+  verify: ['office.code_check', 'office.verify'],
+  code_check: ['office.code_check'],
+  inspect: ['office.inspect'],
+  inspect_many: ['office.inspect_many'],
+  query: ['office.query'],
+  browser: ['office.browser'],
+  plan: ['office.plan'],
+  ask_user: ['office.ask_user'],
+  askuserquestion: ['office.ask_user'],
+  project_context: ['office.project_context'],
+  code_context: ['office.code_context'],
+  read_spill: ['office.read_spill'],
+  tool_help: ['office.tool_help'],
+  web_fetch: ['office.web_fetch'],
+  deliver: ['office.deliver'],
+  fill_template: ['office.fill_template'],
+  publish: ['office.publish'],
+  open_output: ['office.open_output'],
+  lookup_records: ['office.lookup_records'],
+  resolve_record: ['office.resolve_record']
+});
+
+export function normalizeSubagentToolNames(rawList = []) {
+  if (!Array.isArray(rawList) || !rawList.length) return [];
+  const out = [];
+  const seen = new Set();
+  const push = name => {
+    const clean = String(name || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+  const protoResolve = globalThis.GeminiOfficeProtocol?.resolveToolAlias;
+  for (const item of rawList) {
+    const raw = String(item || '').trim();
+    if (!raw) continue;
+    const low = raw.toLowerCase();
+    if (Object.hasOwn(SUBAGENT_TOOL_ALIAS_MAP, low)) {
+      for (const mapped of SUBAGENT_TOOL_ALIAS_MAP[low]) push(mapped);
+      continue;
+    }
+    if (typeof protoResolve === 'function') {
+      const resolved = protoResolve(raw, {});
+      if (resolved?.canonical) {
+        push(resolved.canonical);
+        continue;
+      }
+    }
+    push(raw);
+  }
+  return out;
+}
 
 const ROLE_ALIASES = Object.freeze({
   research: 'research', researcher: 'research', reader: 'research', explorer: 'research',
@@ -618,8 +692,12 @@ export async function runOpenAICompatSubagent({
 
   const hasCustomAllowedTools = Array.isArray(allowedTools) && allowedTools.length > 0;
   const requestedTools = hasCustomAllowedTools
-    ? allowedTools.map(t => String(t || '').trim()).filter(Boolean)
+    ? normalizeSubagentToolNames(allowedTools)
     : [...defaultAllowedToolsForRole(role)];
+  if (hasCustomAllowedTools) {
+    if (!requestedTools.includes('office.read_spill')) requestedTools.push('office.read_spill');
+    if (!requestedTools.includes('office.tool_help')) requestedTools.push('office.tool_help');
+  }
   if (role === 'research' && /\bpython\b/i.test(String(task || '')) && !requestedTools.includes('office.python_script')) {
     requestedTools.push('office.python_script');
   }

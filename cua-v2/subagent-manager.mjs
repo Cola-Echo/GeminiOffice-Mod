@@ -13,7 +13,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { createSubagentProfileStore } from './subagent-profiles.mjs';
-import { defaultAllowedToolsForRole, normalizeSubagentRole, runOpenAICompatSubagent } from './subagent-runner.mjs';
+import { defaultAllowedToolsForRole, normalizeSubagentRole, normalizeSubagentToolNames, runOpenAICompatSubagent } from './subagent-runner.mjs';
 import { createCardStudioController } from './card-studio-api.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -257,7 +257,7 @@ async function atomicWriteJson(filePath, value) {
 }
 
 function buildWebFlashBrief({ runId, task, role, allowedTools, maxRounds, outputSchema, readOnly = false }) {
-  const isReadOnly = Boolean(readOnly || role === 'research' || role === 'verify' || role === 'extract');
+  const isReadOnly = Boolean(readOnly || role === 'research');
   const lines = [
     `[SUBAGENT_TASK run_id=${runId} role=${role}]`,
     `目标：${String(task || '').trim()}`,
@@ -516,7 +516,7 @@ export function createSubagentManager({
     if (!swarmBoard || typeof swarmBoard.handleAction !== 'function') {
       throw Error('当前服务未挂载 SwarmBoard，无法启动网页子代理');
     }
-    const isReadOnly = Boolean(readOnlyTurn || role === 'research' || role === 'verify' || role === 'extract');
+    const isReadOnly = Boolean(readOnlyTurn || role === 'research');
     if (requestedWorktree && !isReadOnly && !projectRoot) {
       throw Object.assign(
         Error('请求了 Git Worktree 独立工作树隔离，但当前未绑定项目目录（project_root），已中止任务以保护主工作区。'),
@@ -674,30 +674,60 @@ export function createSubagentManager({
     }
   }
 
+  async function inferProjectRootFromTask(task) {
+    const m = String(task || '').match(/(?:项目(?:目录|根目录)?|工作区|project_root)\s*[:：=]?\s*[`"'「“]?([A-Za-z]:[\\/][^\s`"'」”<>|?*，。；、！？)）\]]+)/i);
+    if (!m) return '';
+    try {
+      const candidate = resolve(m[1]);
+      if (candidate.length <= 3 || /^[a-z]:\\(?:windows|program files)/i.test(candidate)) return '';
+      const st = await stat(candidate).catch(() => null);
+      return st?.isDirectory() ? candidate : '';
+    } catch {
+      return '';
+    }
+  }
+
+  const SUBAGENT_MUTATING_TOOLS = new Set([
+    'office.apply_patch', 'office.code_patch', 'office.exec_pty', 'office.python_script',
+    'office.deliver', 'office.fill_template', 'office.publish'
+  ]);
+  const SUBAGENT_TASK_READONLY_RE = /(?:只读|暂不修改|不要修改|严禁写入|不修改原文件|\bread[- ]only\b)/i;
+  const SUBAGENT_TASK_WRITE_RE = /(?:修改|写入|编辑|创建|新建|打包|补丁|初始化|保存并导出|apply_patch|write_text|save_project|"action"\s*:\s*"(?:init|pack|save_project)"|action:\s*['"](?:init|pack|save_project)['"])/i;
+
   async function executeSingleRun(args = {}, signal = null, meta = null) {
     const task = String(args.task || '').trim();
     if (!task) return { ok: false, error: '请提供明确的 subagent task 描述' };
 
-    const projectRoot = String(args.project_root || meta?.project_root || '').trim();
+    const rawProjectRoot = String(args.project_root || meta?.project_root || '').trim();
+    const projectRoot = rawProjectRoot || await inferProjectRootFromTask(task);
     const customAgents = await discoverCustomAgents(projectRoot).catch(() => []);
     const reqAgentKey = String(args.agent || args.role || '').trim().toLowerCase();
     const matchedAgent = reqAgentKey
       ? customAgents.find(a => a.slug.toLowerCase() === reqAgentKey || a.name.toLowerCase() === reqAgentKey)
       : null;
 
+    const hasExplicitRole = typeof args.role === 'string' && args.role.trim().length > 0;
     const roleNorm = matchedAgent
       ? { role: matchedAgent.role, normalized: false, unknown: false, original: reqAgentKey }
       : normalizeSubagentRole(args.role || 'research');
-    const role = roleNorm.role;
+    let role = roleNorm.role;
     const explicitMaxRounds = Number(args.max_rounds || matchedAgent?.max_rounds);
     const hasExplicitMaxRounds = Number.isFinite(explicitMaxRounds) && explicitMaxRounds > 0;
     const explicitTimeoutSec = Number(args.timeout_seconds);
     const hasExplicitTimeout = Number.isFinite(explicitTimeoutSec) && explicitTimeoutSec > 0;
     const hasExplicitAllowedTools = (Array.isArray(args.allowed_tools) && args.allowed_tools.length > 0)
       || Boolean(matchedAgent?.tools?.length);
-    const allowedTools = Array.isArray(args.allowed_tools) && args.allowed_tools.length
-      ? args.allowed_tools.map(t => String(t).trim()).filter(Boolean)
-      : (matchedAgent?.tools?.length ? matchedAgent.tools : defaultAllowedToolsForRole(role));
+    let allowedTools = Array.isArray(args.allowed_tools) && args.allowed_tools.length
+      ? normalizeSubagentToolNames(args.allowed_tools)
+      : (matchedAgent?.tools?.length ? normalizeSubagentToolNames(matchedAgent.tools) : defaultAllowedToolsForRole(role));
+    if (!hasExplicitRole && !matchedAgent && args.read_only !== true && !meta?.read_only_turn) {
+      const hasMutatingTool = hasExplicitAllowedTools && allowedTools.some(t => SUBAGENT_MUTATING_TOOLS.has(t));
+      const looksLikeWriteTask = !SUBAGENT_TASK_READONLY_RE.test(task) && SUBAGENT_TASK_WRITE_RE.test(task);
+      if (hasMutatingTool || looksLikeWriteTask) {
+        role = 'executor';
+        if (!hasExplicitAllowedTools) allowedTools = defaultAllowedToolsForRole('executor');
+      }
+    }
     const outputSchema = typeof args.output_schema === 'string'
       ? args.output_schema
       : (args.output_schema && typeof args.output_schema === 'object' ? JSON.stringify(args.output_schema) : '');
@@ -774,7 +804,7 @@ export function createSubagentManager({
       : Math.max(1, Math.min(60, Math.round(hasExplicitMaxRounds ? explicitMaxRounds : 20)));
     const timeoutMs = isOpenAICompat
       ? Math.max(15000, Math.min(3600000, Math.round((hasExplicitTimeout ? explicitTimeoutSec : 600) * 1000)))
-      : Math.max(15000, Math.min(600000, Math.round((hasExplicitTimeout ? explicitTimeoutSec : 180) * 1000)));
+      : Math.max(15000, Math.min(600000, Math.round((hasExplicitTimeout ? explicitTimeoutSec : 480) * 1000)));
 
     const runId = makeRunId();
     const ctl = new AbortController();
@@ -909,7 +939,7 @@ export function createSubagentManager({
             if (timeoutMs - elapsedMs < 15000) {
               throw Error(`OpenAI 兼容接口失败且剩余超时预算不足（已耗 ${Math.round(elapsedMs / 1000)}s），取消网页模型回退：${String(err?.message || err).slice(0, 140)}`);
             }
-            const remainingTimeoutMs = Math.min(timeoutMs - elapsedMs, 180000);
+            const remainingTimeoutMs = Math.min(timeoutMs - elapsedMs, 480000);
             fellBackToWebFlash = true;
             record.backend = `web_flash:${preferredModel}`;
             res = await webFlashFallbackSemaphore(combinedSignal, () => {
@@ -1015,9 +1045,9 @@ export function createSubagentManager({
 
     const startedAt = Date.now();
     const outerTimeoutSec = Number(args.timeout_seconds);
-    const outerBudgetSec = Number.isFinite(outerTimeoutSec) && outerTimeoutSec > 20 ? outerTimeoutSec : 240;
+    const outerBudgetSec = Number.isFinite(outerTimeoutSec) && outerTimeoutSec > 20 ? outerTimeoutSec : 480;
     // Per-child soft timeout leaves 10s headroom so one slow child never aborts completed sibling results!
-    const defaultChildTimeoutSec = Math.max(25, Math.min(outerBudgetSec - 10, 150));
+    const defaultChildTimeoutSec = Math.max(25, Math.min(outerBudgetSec - 10, 300));
 
     const items = await runWithConcurrency(rawTasks, concurrency, async (item, idx) => {
       const reqItemSec = Number(item.timeout_seconds);

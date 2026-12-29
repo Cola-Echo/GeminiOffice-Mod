@@ -301,8 +301,7 @@ export function isAllowed(policy, namespace, name, args={}, opts={}) {
     }
     if (namespace==='office' && name==='git') return isReadOnlyGitArgs(args);
     if (namespace==='office' && name==='project_context') {
-      const act=String(args?.action || args?.mode || '').toLowerCase();
-      return !['save_skill','delete_skill','run_skill','save_rule','delete_rule','append_memory'].includes(act);
+      return globalThis.GeminiOfficeProtocol.isReadOnlyProjectContextArgs(args);
     }
     if (namespace==='windows' && name==='App') return ['find','launch_status'].includes(args.mode);
     if (namespace==='windows' && name==='Window') return READ_ONLY_WINDOW_ACTIONS.has(args.action);
@@ -323,8 +322,7 @@ export function isAllowed(policy, namespace, name, args={}, opts={}) {
   if(tool==='office.verify')return isObservationVerify(args);
   if(tool==='office.resolve_record')return !args.source?.url;
   if(tool==='office.project_context') {
-    const act=String(args?.action || args?.mode || '').toLowerCase();
-    return !['save_skill','delete_skill','run_skill','save_rule','delete_rule','append_memory'].includes(act);
+    return globalThis.GeminiOfficeProtocol.isReadOnlyProjectContextArgs(args);
   }
   if(tool==='office.query')return !args?.output_to_file;
   if(tool==='office.inspect')return String(args?.mode || '').toLowerCase()!=='extract_to_file' && !args?.output_to_file && !args?.output_path;

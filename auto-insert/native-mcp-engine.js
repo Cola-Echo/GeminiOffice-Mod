@@ -5992,7 +5992,9 @@
         input.equals_text=owner.grant.comparison;input.return_image=false;
       }
       if(!schema)throw Error('工具名称不在本机目录中');
-      if(!isDetachedExec){
+      const isSwarmWorkerTab=Boolean(swarmClient()?.getSwarmContext?.()?.swarm_id);
+      const isBindingExemptTool=['office.swarm','office.read_spill','office.tool_help','office.runtime_status'].includes(call.name);
+      if(!isDetachedExec && !isSwarmWorkerTab && !isBindingExemptTool){
         const liveWs=globalThis.GeminiOfficeWorkspace;
         const liveProjId=liveWs?.projectId?.()||'';
         if(liveProjId&&owner.projectFromJournal)delete owner.projectFromJournal;
@@ -13813,8 +13815,10 @@
       if(receiptDraftText(input)===fullText)setInput(input,original,fullText);
       throw Error('发送按钮未就绪');
     }
-    const projectObj=ws?.get('project',ws.projectId())||null;
-    const project=worktreeRoots?.worktree||projectObj?.root||initialRoot;
+    const swarmIdent=swarmClient()?.getIdentity?.()||null;
+    const swarmBoundRoot=swarmIdent?.worktree_path||swarmIdent?.project_root||'';
+    const projectObj=swarmBoundRoot?null:(ws?.get('project',ws.projectId())||null);
+    const project=worktreeRoots?.worktree||swarmBoundRoot||projectObj?.root||initialRoot;
     const projectKey=projectObj?.folderKey||'';
     const quickMod=globalThis.GeminiOfficeQuick;
     const quickTask=!resumingPrevious&&!options.continuation&&!attachments().length&&
@@ -13870,7 +13874,8 @@
       Promise.resolve(ws?.namedInputs?.(original)).catch(()=>null),
       protocol.parseGemRoute?.(routeAtSend)?loadGemBindings(true).catch(()=>gemBindingsCache):null
     ]);
-    if(Object.hasOwn(found,'project_binding') && found.project_binding!==projectKey && found.project_binding!==null)throw Error('所选项目与工具目录不匹配');
+    if(!swarmBoundRoot && Object.hasOwn(found,'project_binding') && found.project_binding!==projectKey && found.project_binding!==null)throw Error('所选项目与工具目录不匹配');
+    const effectiveProjectKey=swarmBoundRoot?(found.project_binding||''):projectKey;
     const quickReceiptText=quickRes&&safeQuick
       ?(quickMod.nativeFastPath?quickMod.nativeFastPath(quickRes,safeQuick):quickRes.complete?quickMod.receipt(quickRes,safeQuick):quickMod.continueLookup(quickRes))
       :'';
@@ -14157,7 +14162,7 @@
         ...(options.modelLabels?{modelLabels:options.modelLabels}:{}),
         beforeRowId:tailId,beforeQueryHash:tailText?await receiptDigest(tailText):'',
         textOnly:chips.length===0,canResume:!options.authorize&&chips.length===0},
-      project,projectId:projectObj?.id||'',projectBinding:projectKey,grant,
+      project,projectId:projectObj?.id||'',projectBinding:effectiveProjectKey,grant,
       round:sameRun&&followup?.phase==='paused_user'?(followup.round||0)+1:1,
       ...(resumeReadback?{needsRecoveryRead:true}:{}),
       ...(sameRun&&followup?{saveRevision:followup.saveRevision||0}:{}),

@@ -7,6 +7,9 @@ import { join } from 'node:path';
 import { createSubagentProfileStore, protectSecret, unprotectSecret } from '../cua-v2/subagent-profiles.mjs';
 import { createSubagentManager } from '../cua-v2/subagent-manager.mjs';
 import { createSwarmBoard } from '../cua-v2/swarm-board.mjs';
+import { defaultAllowedToolsForRole, normalizeSubagentToolNames } from '../cua-v2/subagent-runner.mjs';
+import { isAllowed } from '../policy.mjs';
+import '../auto-insert/native-protocol.js';
 
 async function main() {
   const workspace = {};
@@ -700,6 +703,136 @@ async function main() {
       await assert.rejects(() => access(rosterLock), 'stale roster lock file must be removed after create');
       await assert.rejects(() => access(admissionLock), 'stale admission lock file must be removed after spawn');
       console.log(`[PASS] Stale cross-process lock reclamation (create ${createMs}ms, spawn ${spawnMs}ms)`);
+    }
+
+    // 13. Regression test: subagent permission lockouts, verify/extract writable lease, alias normalization,
+    //     ownBoard exemption, readonly sillytavern-card skill checks, and writable Swarm worker prose immunity
+    {
+      // 13a. Role toolset completeness & Tier-1 alias normalization
+      assert.deepEqual(
+        normalizeSubagentToolNames(['fs', 'py', 'verify']),
+        ['office.files', 'office.python_script', 'office.code_check', 'office.verify']
+      );
+      for (const r of ['code', 'verify', 'extract']) {
+        const list = defaultAllowedToolsForRole(r);
+        assert.ok(list.includes('office.project_context'), `${r} toolset must include office.project_context`);
+        assert.ok(list.includes('office.tool_help'), `${r} toolset must include office.tool_help`);
+      }
+
+      // 13b. web_flash verify & extract receive writable lease; omitted role with write task upgrades to executor; explicit research stays inherit
+      const permEvents = [];
+      const permMgr = createSubagentManager({
+        runtimeDir: join(dir, 'perm-runtime'),
+        useDpapi: false,
+        swarmBoard: {
+          async handleAction(action, a) {
+            permEvents.push({ action, args: a });
+            if (action === 'create') return { ok: true, swarm_id: 'sw_perm_' + permEvents.length };
+            if (action === 'spawn') return { ok: true, seq: 1 };
+            if (action === 'read') return { ok: true, posts: [{ seq: 2, from: 'sub1', kind: 'done', text: 'ok' }] };
+            return { ok: true };
+          }
+        },
+        callTool: async () => ({ content: [{ type: 'text', text: '{}' }] }),
+        listTools: async () => []
+      });
+
+      for (const wRole of ['verify', 'extract']) {
+        permEvents.length = 0;
+        const r = await permMgr.handleAction({ action: 'run', task: `run ${wRole} checks`, role: wRole, backend: 'web_flash' });
+        assert.equal(r.ok, true);
+        assert.equal(r.workspace_mode, 'lease', `${wRole} web_flash subagent must receive writable lease`);
+        const sp = permEvents.find(e => e.action === 'spawn');
+        assert.equal(sp?.args?.workspace, 'lease');
+        assert.deepEqual(sp?.args?.owned_paths, ['**']);
+      }
+
+      // Omitted role with explicit write task -> upgrades to executor (lease)
+      permEvents.length = 0;
+      const rAutoWrite = await permMgr.handleAction({
+        action: 'run',
+        task: '初始化角色卡源码并打包导出',
+        backend: 'web_flash'
+      });
+      assert.equal(rAutoWrite.ok, true);
+      assert.equal(rAutoWrite.role, 'executor', 'omitted role with write task must auto-upgrade to executor');
+      assert.equal(rAutoWrite.workspace_mode, 'lease');
+
+      // Omitted role with mutating allowed_tools -> upgrades to executor (lease)
+      permEvents.length = 0;
+      const rAutoTools = await permMgr.handleAction({
+        action: 'run',
+        task: 'inspect workspace',
+        allowed_tools: ['fs', 'py'],
+        backend: 'web_flash'
+      });
+      assert.equal(rAutoTools.ok, true);
+      assert.equal(rAutoTools.role, 'executor', 'omitted role with mutating allowed_tools must auto-upgrade to executor');
+      assert.equal(rAutoTools.workspace_mode, 'lease');
+
+      // Explicit role: "research" stays read-only inherit even if task mentions writing
+      permEvents.length = 0;
+      const rExpRo = await permMgr.handleAction({
+        action: 'run',
+        task: '修改并打包',
+        role: 'research',
+        backend: 'web_flash'
+      });
+      assert.equal(rExpRo.ok, true);
+      assert.equal(rExpRo.role, 'research');
+      assert.equal(rExpRo.workspace_mode, 'inherit');
+
+      // 13c. Read-only sillytavern-card run_skill actions allowed in readonly mode; mutating init blocked
+      for (const roSub of ['validate', 'scan_cliches', 'simulate', 'list_projects']) {
+        assert.equal(
+          isAllowed({ mode: 'readonly' }, 'office', 'project_context', {
+            action: 'run_skill',
+            slug: 'sillytavern-card',
+            params: { action: roSub }
+          }),
+          true,
+          `readonly must allow sillytavern-card ${roSub}`
+        );
+      }
+      assert.equal(
+        isAllowed({ mode: 'readonly' }, 'office', 'project_context', {
+          action: 'run_skill',
+          slug: 'sillytavern-card',
+          params: { action: 'init' }
+        }),
+        false,
+        'readonly must block sillytavern-card init'
+      );
+
+      // 13d. Frontend protocol: ownBoard bypasses explicitOnly/reviewOnly; writable Swarm worker ignores prose downgrade
+      const proto = globalThis.GeminiOfficeProtocol;
+      const prevClient = globalThis.GeminiOfficeSwarmClient;
+      try {
+        globalThis.GeminiOfficeSwarmClient = {
+          getSwarmContext: () => ({ swarm_id: 'sw_test_perm', worker_name: 'sub1', workspace_mode: 'lease' })
+        };
+        const owner = {
+          grant: { explicitOnly: 'office.files', reviewOnly: true, explainOnly: true },
+          allowed: ['office.files']
+        };
+        assert.equal(
+          proto.isToolCallAllowed(owner, {
+            name: 'office.swarm',
+            args: { action: 'post', swarm_id: 'sw_test_perm', kind: 'done', text: 'done' }
+          }, []),
+          true,
+          'ownBoard report must bypass explicitOnly/reviewOnly/explainOnly'
+        );
+        const envelope = '【Swarm Worker 任务简报】\n只使用 office.files 查看，暂不修改任何文件。';
+        const g = proto.humanGrant(envelope, {}, '', []);
+        assert.equal(Boolean(g.reviewOnly), false, 'writable lease worker must not be downgraded to reviewOnly by brief prose');
+        assert.equal(g.explicitOnly, '', 'worker envelope must not trigger explicitOnly restriction');
+        assert.equal(Boolean(g.explainOnly), false, 'worker envelope must not trigger explainOnly restriction');
+      } finally {
+        if (prevClient === undefined) delete globalThis.GeminiOfficeSwarmClient;
+        else globalThis.GeminiOfficeSwarmClient = prevClient;
+      }
+      console.log('[PASS] Subagent permission regressions (verify/extract lease, auto-upgrade, alias map, readonly skill & ownBoard/prose immunity)');
     }
   } finally {
     if (mockServer) await new Promise(r => mockServer.close(r));

@@ -1502,7 +1502,7 @@ export function isSwarmReadOnlyToolCall(name,input={}) {
   if (name==='office.query') return !a.output_to_file;
   if (name==='office.browser') {
     const act=String(a.action || '').toLowerCase();
-    return ['tabs','snapshot','status','diagnostics','screenshot','network','downloads','extract','watch_download','wait_until_settled'].includes(act) && !a.output_to_file;
+    return ['tabs','snapshot','status','diagnostics','console_logs','network_errors','screenshot','network','downloads','extract','watch_download','wait_until_settled'].includes(act) && !a.output_to_file;
   }
   if (name==='office.web_fetch') {
     const m=String(a.method || 'GET').toUpperCase();
@@ -1536,8 +1536,7 @@ export function isSwarmReadOnlyToolCall(name,input={}) {
     return name==='office.wait' ? !a.save_path && a.kind!=='download_http' : true;
   }
   if (name==='office.project_context') {
-    const act=String(a.action || a.mode || '').toLowerCase();
-    return !['save_skill','delete_skill','run_skill','save_rule','delete_rule','append_memory'].includes(act);
+    return globalThis.GeminiOfficeProtocol.isReadOnlyProjectContextArgs(a);
   }
   if (typeof globalThis.GeminiOfficeProtocol?.readOnlyCall==='function') {
     return globalThis.GeminiOfficeProtocol.readOnlyCall({name,args:a})===true;
@@ -5055,7 +5054,7 @@ async function dispatchNativeRequest(method,args,signal,dispatchOverride) {
       throw Error('公告板成员授权已失效');
     const spelling=p=>process.platform==='win32'?resolve(p).toLowerCase():resolve(p);
     const roots=[board.project_root,member.worktree_path].filter(Boolean).map(spelling);
-    if ([resolvedBoundWorkspace,origInputProjectRoot,args.project_root].filter(Boolean).some(p=>!roots.includes(spelling(p))))
+    if (roots.length > 0 && [origInputProjectRoot].filter(Boolean).some(p=>!roots.includes(spelling(p))))
       throw Error('公告板与当前工作区不符');
   }
   if (ownBoard) {
@@ -5134,7 +5133,7 @@ async function dispatchNativeRequest(method,args,signal,dispatchOverride) {
     const effectiveWorkspace=swarmWorktreeRoot || workspace;
     if (workspace && !isExternalToolName(name) && origInputProjectRoot) {
       const normOrig=resolve(origInputProjectRoot).toLowerCase();
-      const allowedRoots=[workspace,swarmWorktreeRoot,resolvedSwarmWorkspace?.git_repo_root]
+      const allowedRoots=[workspace,swarmWorktreeRoot,resolvedSwarmWorkspace?.git_repo_root,resolvedSwarmWorkspace?.project_root]
         .filter(Boolean)
         .map(p=>resolve(p).toLowerCase());
       if (!allowedRoots.includes(normOrig)) {

@@ -191,7 +191,7 @@
   const PERMISSION_BY_VALUE=new Map(PERMISSION_TIERS.map(t=>[t.value,t]));
   const AUTONOMOUS_ACK_KEY='goAutonomousAcknowledgedAt';
   const POLICY_CORRUPT_TEXT='检测到策略配置文件 runtime-policy.json 损坏，已自动降级为只读保护模式。';
-  const permState={mode:'supervised',stopped:false,loaded:false,busy:false,error:'',policyCorrupt:false,autonomousAcknowledgedAt:null};
+  const permState={mode:'supervised',stopped:false,loaded:false,busy:false,error:'',policyCorrupt:false,autonomousAcknowledgedAt:null,overrides:null};
   function normalizeAccessMode(raw) {
     const v=String(raw || '').trim().toLowerCase();
     if (v==='autonomous') return 'autonomous';
@@ -394,6 +394,10 @@
     if (typeof info.desktop_stopped==='boolean') permState.stopped=info.desktop_stopped;
     if (typeof info.policy_corrupt==='boolean') permState.policyCorrupt=info.policy_corrupt;
     else if (typeof pv2?.corrupt==='boolean') permState.policyCorrupt=pv2.corrupt;
+    const ov=(info.policy_overrides && typeof info.policy_overrides==='object')
+      ? info.policy_overrides
+      : (pv2?.overrides && typeof pv2.overrides==='object'?pv2.overrides:null);
+    if (ov) permState.overrides={...ov};
     const ack=info.autonomous_acknowledged_at ?? pv2?.autonomous_acknowledged_at;
     if (typeof ack==='string' && ack.trim()) {
       permState.autonomousAcknowledgedAt=ack.trim();
@@ -420,7 +424,7 @@
       }));
     }
   }
-  async function requestDesktopMode(operation,{broadcast=true,silent=false,mode='',autonomousAcknowledgedAt=''}={}) {
+  async function requestDesktopMode(operation,{broadcast=true,silent=false,mode='',autonomousAcknowledgedAt='',overrides=null}={}) {
     if (!operation || !chrome.runtime?.sendMessage) return null;
     const isRead=operation==='desktop_status';
     const switchingAutonomous=operation==='desktop_autonomous' || mode==='autonomous';
@@ -436,7 +440,8 @@
         type:'gemini-office:mode',
         operation,
         ...(mode?{mode}:{}),
-        ...(ackIso?{autonomous_acknowledged_at:ackIso}:{})
+        ...(ackIso?{autonomous_acknowledged_at:ackIso}:{}),
+        ...(overrides && typeof overrides==='object'?{overrides}:{})
       };
       const info=await chrome.runtime.sendMessage(payload);
       if (info?.ok && (info.access_mode!==undefined || info.policy_v2 || typeof info.desktop_stopped==='boolean' || typeof info.policy_corrupt==='boolean')) {
@@ -1921,6 +1926,31 @@
     );
     target.append(row);
   }
+  function buildAutonomousProgramExecRow() {
+    if (activePermTier().value!=='autonomous') return null;
+    const wrap=el('div','','go-mod-section-sub');
+    const allowExec=permState.overrides?.confirm_program_exec===false;
+    const [chkWrap,chk]=check('允许全自动执行 Python 脚本与终端命令',allowExec);
+    chk.dataset.goAutonomousProgramExec='1';
+    chk.disabled=!permState.loaded || permState.busy;
+    chk.onchange=async e=>{
+      if (!e.isTrusted || permState.busy) return;
+      const nextAllow=chk.checked;
+      const nextOverrides={...(permState.overrides || {}),confirm_program_exec:!nextAllow};
+      const info=await requestDesktopMode('set_policy_v2',{mode:'autonomous',overrides:nextOverrides});
+      if (info?.ok) {
+        setPanelNotice(nextAllow
+          ? '已允许全自动模式直接执行 Python 脚本与终端命令。'
+          : '已恢复全自动模式程序执行拦截（仅受控 verify 通道）。',4800);
+      } else {
+        chk.checked=allowExec;
+      }
+      render();
+    };
+    const note=el('p','开启后全自动托管可直接运行 python_script 与 exec_pty；关闭时仅允许受控 verify 单测通道。','go-note');
+    wrap.append(chkWrap,note);
+    return wrap;
+  }
   function showMinimalSettings() {
     renderSettingsViewToggleBar();
 
@@ -1936,6 +1966,8 @@
         {value:'autonomous',label:'全自动托管',desc:'无人值守长任务：放开桌面与长会话自动接续'}
       ],detectActiveWorkPreset(),val=>applyWorkPreset(val),'go-seg-fill')
     );
+    const minAutoExecRow=buildAutonomousProgramExecRow();
+    if (minAutoExecRow) presetSec.append(minAutoExecRow);
     if (permState.stopped || permState.policyCorrupt) {
       const alertRow=actions();
       if (permState.stopped) {
@@ -2247,7 +2279,8 @@
     };
     corruptBanner.append(corruptMsg,repairBtn);
 
-    permGroup.append(field('电脑权限',mode),resume,corruptBanner,actions(button('站点授权与审核面板',async()=>{
+    const fullAutoExecRow=buildAutonomousProgramExecRow();
+    permGroup.append(field('电脑权限',mode),...(fullAutoExecRow?[fullAutoExecRow]:[]),resume,corruptBanner,actions(button('站点授权与审核面板',async()=>{
       const reply=await chrome.runtime.sendMessage({type:'gemini-office:open-control-panel'});
       if(!reply?.ok) throw new Error(reply?.error||'未能打开控制面板');
     })),permissionHelp());
