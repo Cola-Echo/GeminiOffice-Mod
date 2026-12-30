@@ -3176,6 +3176,27 @@ globalThis.GeminiOfficeProtocol=(()=>{
     if(args.action==='tabs')return {...args,surface:args.surface||'daily',include_open:args.include_open??true};
     return !args.tab_id||!args.surface?{...args,surface:'daily'}:args;
   }
+  // Use the effective tool schema, including read-only and helper restrictions.
+  function canRecordPlan(intent,grant,tools,opts={}){
+    if(grant.explainOnly||grant.reviewOnly||grant.readOnlyPrompt||opts.readonlyHelpers?.includes('office.plan'))return false;
+    const plan=tools?.find(t=>t.name==='office.plan');
+    const actions=plan?.inputSchema?.properties?.action?.enum;
+    if(!plan||Array.isArray(actions)&&!actions.includes('set'))return false;
+    return !/(?:不要|不用|别|禁止|无需|跳过|取消|不必|不需要|不准|不许|勿).{0,10}(?:计划|清单|待办|规划|工具|todo|plan)|\b(?:skip|without|no|never|don't|do not)\b.{0,22}\b(?:plans?|planning|todo|checklist|tools?)\b/iu.test(intent);
+  }
+  function turnPlanning(intent,grant,tools,opts={}){
+    if(opts.skipPlanning||!canRecordPlan(intent,grant,tools,opts))return {};
+    const update='每完成一项按实际结果用 office.plan(action:"set") 更新完整 steps，保留其余项和依赖，完成标 completed，下一项标 in_progress。';
+    if(opts.hasPlan)return {rule:'沿用当前待办和已完成状态，不要重新建单。缺少完整步骤先用 office.plan(action:"get") 读取。'+update};
+    const tasks=opts.continuing?[]:explicitPlanSteps(intent);
+    const rule=(tasks.length?'用户已列出 '+tasks.length+' 项任务，':
+      '简单问答和不足 3 项的任务不自动建单。按独立可验收的行动计数，不按工具调用次数、文件数或对话轮数计。预计至少 3 项时，')+
+      '执行或委派前先直接调用 office.plan(action:"set",steps:[{step,status},…])，当前项 in_progress，其余 pending。'+update+'用户明确要求优先，需澄清或确认时先询问。';
+    if(!tasks.length)return {rule};
+    const steps=tasks.map((step,i)=>({step,status:i?'pending':'in_progress'}));
+    opts.onInitialPlan?.(steps);
+    return {rule,sample:{name:'office.plan',arguments:{action:'set',steps}}};
+  }
   function turnDeliveryGuide(intent,grant,tools){
     const lines=[];
     if(grant.explainOnly)return '本轮按要求直接讲解。';
@@ -3813,12 +3834,13 @@ globalThis.GeminiOfficeProtocol=(()=>{
     const allowed=Array.isArray(options?.allowed)?options.allowed:[];
     const intent=options?.intent??options?.opts?.intent??'';
     const toolList=cat?promptTools(cat,allowed,{...(options?.opts||{}),explicitOnly:grant.explicitOnly,toolViewMode:'tier1'}):[];
+    const planning=turnPlanning(intent,grant,toolList,options?.opts);
     const envHead=options?.envHead!==undefined
       ? String(options.envHead||'').trim()
       : (cat?String(environmentHead(cat.environment||{},project)||'').trim():'');
     const sample=options?.firstCallSample!==undefined
       ? options.firstCallSample
-      : (cat?firstCallSample(toolList,grant,true,intent,cat):null);
+      : planning.sample||(cat?firstCallSample(toolList,grant,true,intent,cat):null);
     let scopeLine='';
     if(options?.scopeLine!==undefined){
       scopeLine=String(options.scopeLine||'').trim();
@@ -3828,7 +3850,7 @@ globalThis.GeminiOfficeProtocol=(()=>{
         ? '外部目录 '+[...cat.external_pending].sort(cmpName).map(s=>'ext.'+s+'.*').join('、')+'，按需用 tool_help{tool} 查询。' : '';
       scopeLine=[
         pending,
-        turnDeliveryGuide(intent,grant,toolList),
+        turnDeliveryGuide(intent,grant,toolList),planning.rule,
         interactionGuide(intent,grant,toolList,!!cat.readonly_operations||cat.environment?.access_mode==='readonly'||grant.reviewOnly||grant.readOnlyPrompt,sample)
       ].filter(Boolean).join('\n').trim();
     }
@@ -3877,9 +3899,10 @@ globalThis.GeminiOfficeProtocol=(()=>{
       return dynamicGuide;
     }
     // Only human turns repeat names and the call format. Automatic receipts stay small.
+    const planning=first||opts.humanTurn?turnPlanning(opts.intent,grant,toolList,opts):{};
     const priorTools=opts.prevCatalogSnapshot?.tools;
     if(!first&&!(priorTools&&Object.keys(priorTools).length===0&&preferred.length)){
-      const compactHead=['本轮标识 '+token,turnDeliveryGuide(opts.intent,grant,toolList),
+      const compactHead=['本轮标识 '+token,turnDeliveryGuide(opts.intent,grant,toolList),planning.rule,
         opts.humanTurn?followupGuide(preferred,token,grant,!!catalog.readonly_operations||catalog.environment?.access_mode==='readonly'):''
       ].filter(Boolean).join('\n');
       if(opts?.prevCatalogSnapshot){
@@ -3923,8 +3946,8 @@ globalThis.GeminiOfficeProtocol=(()=>{
       ? '当前处于 autonomous 自主模式（confirm_program_exec=true）：shell（office.exec_pty）与 office.python_script 默认受程序执行策略拦截；探查/读码/检索请用 fs / git / subagent / query / inspect，项目单测与语法检查请直接用 verify({target:"npm:test"|"node:syntax"|"python:syntax"}) 或 verify({action:"targets"})（受控验证通道，无需 shell），勿反复试探 shell 或 python_script。'
       : '';
     const viewMode=normalizeToolViewMode(opts?.toolViewMode??catalog?.tool_view_mode??'tier1');
-    const sample=firstCallSample(toolList,grant,viewMode==='tier1',opts.intent,catalog);
-    const scopeLine=[restriction,pending,subagentLine,askUserLine,autonomousPyNote,turnDeliveryGuide(opts.intent,grant,toolList),
+    const sample=planning.sample||firstCallSample(toolList,grant,viewMode==='tier1',opts.intent,catalog);
+    const scopeLine=[restriction,pending,subagentLine,askUserLine,autonomousPyNote,turnDeliveryGuide(opts.intent,grant,toolList),planning.rule,
       interactionGuide(opts.intent,grant,toolList,!!catalog.readonly_operations||catalog.environment?.access_mode==='readonly'||grant.reviewOnly||grant.readOnlyPrompt,sample)].filter(Boolean).join('\n');
     if(viewMode==='tier1'){
       const parts=renderTier1Guide(catalog,token,project,toolList,allowed,grant,head,scopeLine,opts.intent,sample);
@@ -4218,6 +4241,46 @@ globalThis.GeminiOfficeProtocol=(()=>{
   const RESUME_WRITES=/(?:^|[，,。；;\n])\s*(?:(?:请|现在|本轮|本次|please\b|now\b)\s*)*(?:(?:恢复|允许|重新允许|可以)(?:可写|写(?:入|操作|文件|权限)?|编辑)|(?:解除|取消|退出)(?:之前的?)?(?:临时)?只读(?:限制|模式|锁)?|切换(?:到|为)可写(?:模式)?|\b(?:resume (?:writing|editing)|(?:enable|allow) (?:writes|edits)|(?:leave|exit|disable) read[- ]only mode|switch to write mode)\b)(?:了|吧)?\s*(?=$|[，,。；;！!.\n]|然后|并|\b(?:then|and)\b)/iu;
   const AWAITS_USER=/(?:等(?:待)?|待|直到|除非|如(?:果)?|当)(?:我|用户|本人)[^，,。；;\n]{0,20}(?:确认|同意|批准|授权|允许|回复|通知|说)|\b(?:if|when|once|until|unless|after) (?:I|the user) (?:approve|agree|confirm|authorize|allow|say)\b/iu;
   const quotedIntent=/\x60{3}[\s\S]*?(?:\x60{3}|$)|[「“"][^」”"\n]*[」”"]|『[^』\n]*』|‘[^’\n]*’|(?<!\w)'[^'\n]+'(?!\w)|\x60[^\x60\n]*\x60/gu;
+  // Only explicit task lists qualify here. This parser neither grants access nor schedules tools.
+  function explicitPlanSteps(text){
+    if(typeof text!=='string'||text.length>12000)return [];
+    const raw=text.trim();
+    const excluded=/[?？\x60]|~~~|(?:^|\n)\s*>|例如|示例|举例|假设|如果|不要|不用|无需|禁止|不得|不许|暂不|请勿|只需解释|以下(?:内容|文本)|有何|为什么|需要多久|是否(?:必要|可行|合理|合适|有用)|是什么|有哪些|能否|怎么办|\b(?:example|suppose|if|never|don't|do not|not yet|questions?)\b/iu;
+    if(!raw||excluded.test(raw)||AWAITS_USER.test(raw)||instructionClause(raw)||instructionsOnly(raw))return [];
+    const task=raw.replace(/^(?:(?:请你?|麻烦你?|帮我|please\b)\s*){0,3}/iu,'')
+      .replace(/^(?:(?:依次|按顺序)(?:完成|执行|处理|做)|(?:依次|按顺序)?(?:完成|执行|处理|做)?(?:以下|下面|这)?(?:[三四五六七八九十\d]+(?:个|项|件|步)?)?(?:任务|操作|步骤|件事|项工作|事项)|(?:do|complete|perform) (?:these|the following)(?: \d+)? (?:tasks|steps))\s*[:：\n]\s*/iu,'');
+    const marks=[...task.matchAll(/(?:^|[\s；;，,。])(?:[(（](\d{1,3})[)）]|(\d{1,3}|[一二三四五六七八九十])[、.)）．](?!\d))[^\S\n]*/gu)];
+    let parts;
+    if(marks.length>=3&&marks[0].index===0){
+      if(marks.some(([,n,d],i)=>(Number(n||d)||'一二三四五六七八九十'.indexOf(d)+1)!==i+1))return [];
+      parts=marks.map((m,i)=>task.slice(m.index+m[0].length,marks[i+1]?.index));
+    }else if(/^[-*•]\s/u.test(task)){
+      parts=task.split(/\r?\n/u).filter(s=>s.trim());
+      if(parts.some(s=>!/^[-*•]\s+/u.test(s)))return [];
+      parts=parts.map(s=>s.slice(1));
+    }else if(/^(?:首先|先|first\b)/iu.test(task)&&/(?:最后|最终|\bfinally\b)/iu.test(task)){
+      parts=task.replace(/^(?:首先|先|first\b)[，,\s]*/iu,'').split(/(?:然后|接着|之后再|再|最后|最终|\b(?:and\s+)?(?:then|next|finally)\b)[，,\s]*/iu);
+    }else return [];
+    if(parts.length<3||parts.length>256)return [];
+    const steps=[...new Set(parts.map(s=>s.trim().replace(/[，,；;。.!！]+$/u,'').trim()))];
+    const goals=new Set();
+    for(const step of steps){
+      if(!step||step.length>500||/[\n\r{}]|(?:吗|么|呢)$|^(?:别|勿|不|如何|怎么)/u.test(step))return [];
+      const words=step.replace(/^(?:请你?|帮我|首先|然后|接着|最后|先|再|\b(?:please|first|then|next|finally)\b)[，,\s]*/iu,'');
+      const verb=/^(?:检查|排查|定位|验收|跑(?=测试|单测|回归)|分析|审查|审核|整理|设计|开发|实现|重构|修复|修正|升级|优化|更新|编写|撰写|补充|添加|绘制|生成|输出|给出|提供|总结|复核|回归|\b(?:review|audit|diagnose|design|implement|refactor|debug|update|optimi[sz]e|add|prepare|produce|validate|report)\b)/iu.exec(words)||LOCAL_ACTION_RE.exec(words);
+      if(!verb||verb.index!==0)return [];
+      const target=words.slice(verb[0].length).trim();
+      const standalone=/^(?:验证|测试|验收|回归测试|编译|test|verify|validate|build)$/iu.test(words);
+      if(!standalone&&!/^[\p{L}\p{N}“「'"《/\\.]/u.test(target))return [];
+      // Reading several files can take multiple calls for a single outcome.
+      const access=/^(?:查看|看|读|打开|关闭|启动|搜索|查找|检索|扫描|\b(?:open|close|read|view|launch|search|find|scan)\b)/iu.test(words);
+      const sameOutput=/^(?:修改|编辑|写入|保存|生成|导出|输出|创建|edit|modify|write|save|generate|export|create)$/iu.test(verb[0]);
+      const goal=access?'access':sameOutput?'output:'+target:words;
+      goals.add(goal.toLowerCase().replace(/\s+/gu,''));
+    }
+    return goals.size>=3?steps:[];
+  }
+
   function currentWriteInstructions(words){
     return words.split(/[。；;！!\n]|(?<=[?？])/u).filter(sentence=>!AWAITS_USER.test(sentence));
   }
@@ -4855,6 +4918,7 @@ globalThis.GeminiOfficeProtocol=(()=>{
     parsePacketObject,repairJsonStringsAndCommas,hasClosedJsonFence,
     mutationKey,mergeMutations,receiptState,needsExplicitCheck,isObservationVerify,readOnlyCall,pure,fileWritePaths,disjointWriteInfo,schedulingRequest,scheduleWave,dependencyError,materializeCall,checkedReferenceTargets,referenceFields,signature,guide,guideDelta,catalogSnapshot,catalogDelta,callExample,
     humanGrant,followupReadScope,toolRestriction,resolveToolScope,resolveAllowedTools,isToolCallAllowed,ownSwarmBoardCall,
+    explicitPlanSteps,canRecordPlan,
     requestedOutputs,requestsOutputWrite,instructionsOnly,expectsLocalReceipt,isGenerationErrorReply,reportsTaskFailure,windowWorkflow,desktopFollowup,wantsAnswerImage,
     explicitWebsiteOpen,browserTargetInput,scopedInput,documentSearchScope,environmentHead,recomputeContract,recomputeScript,sourceCheckForCall,parseTurn1Frame,proseResource,
     fileReadGuide,documentPageGuide,deniesLocalCapability,deniesLocalFileRead,isFalseRefusalUploadAsk,

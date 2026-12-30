@@ -5515,7 +5515,7 @@ async function executeNativeCall(args,signal,dispatch) {
     const subSummary=typeof dispatch?.getSubagentSummary==='function'
       ? await dispatch.getSubagentSummary().catch(()=>null)
       : null;
-    let manifestVersion='1.0.0';
+    let manifestVersion='1.1.0';
     try {
       const mf=JSON.parse(await readFile(join(root,'auto-insert','manifest.json'),'utf8'));
       if (mf?.version) manifestVersion=String(mf.version);

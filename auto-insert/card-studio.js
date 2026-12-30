@@ -450,11 +450,21 @@
     b.onclick = async e => {
       e?.preventDefault?.();
       if (b.disabled) return;
-      b.disabled = true;
       try {
-        await onClick(b);
+        // Keep dialog openers focused until showModal() records the opener.
+        const pending = onClick(b);
+        if (pending?.then) {
+          b.disabled = true;
+          await pending;
+        }
       } catch (err) {
-        showNotice(String(err?.message || err || '操作失败'), 'error');
+        const msg = String(err?.message || err || '操作失败');
+        const alert = b.closest?.('.cs-modal[open]')?.querySelector('[role="alert"]');
+        if (alert) {
+          alert.textContent = msg;
+          alert.hidden = false;
+          alert.focus();
+        } else showNotice(msg, 'error');
       } finally {
         b.disabled = false;
       }
@@ -473,8 +483,9 @@
   }
 
   function makeField(label, control, hintText = '') {
-    const wrap = el('div', '', 'cs-field');
-    const head = el('div', '', 'cs-field-label');
+    const single = ['INPUT', 'SELECT', 'TEXTAREA'].includes(control.tagName);
+    const wrap = el(single ? 'label' : 'div', '', 'cs-field');
+    const head = el(single ? 'span' : 'div', '', 'cs-field-label');
     head.append(el('span', label));
     if (hintText) head.append(el('span', hintText, 'cs-field-hint'));
     wrap.append(head, control);
@@ -669,21 +680,52 @@
   function openModal(titleText, buildBody, buildFooter) {
     const backdrop = document.getElementById('cs-modal-backdrop');
     if (!backdrop) return () => {};
+    const modal = el('dialog', '', 'cs-modal');
+    modal.setAttribute('aria-labelledby', 'cs-modal-title');
     const close = () => {
+      if (!modal.open) return;
+      modal.close();
       backdrop.hidden = true;
       backdrop.replaceChildren();
+      // A project refresh can remove the original trigger while the modal is open.
+      if (document.activeElement === document.body) {
+        const fallback = [...document.querySelectorAll('#cs-composer, .cs-new-card')]
+          .find(node => node.getClientRects().length && !node.disabled);
+        (fallback || document.querySelector('.cs-theme'))?.focus();
+      }
     };
-    const modal = el('div', '', 'cs-modal');
     const head = el('div', '', 'cs-modal-head');
-    head.append(el('strong', titleText), makeBtn('关闭', close, 'cs-btn cs-btn-sm'));
+    const title = el('strong', titleText);
+    title.id = 'cs-modal-title';
+    head.append(title, makeBtn('关闭', close, 'cs-btn cs-btn-sm'));
     const body = el('div', '', 'cs-modal-body');
     const foot = el('div', '', 'cs-modal-foot');
     buildBody(body, close);
     buildFooter(foot, close);
+    const error = el('div', '', 'cs-notice is-error');
+    error.setAttribute('role', 'alert');
+    error.tabIndex = -1;
+    error.hidden = true;
+    body.append(error);
     modal.append(head, body, foot);
+    modal.oncancel = e => { e.preventDefault(); close(); };
+    let pressedOutside = false;
+    modal.onpointerdown = e => { pressedOutside = e.target === modal; };
+    modal.onclick = e => { if (pressedOutside && e.target === modal) close(); };
+    modal.onkeydown = e => {
+      if (e.key !== 'Tab') return;
+      // Native inertness excludes the page. Also wrap before browser chrome.
+      const stops = [...modal.querySelectorAll('button, input, select, textarea, summary, a[href], [tabindex]')]
+        .filter(node => node.tabIndex >= 0 && !node.disabled && node.getClientRects().length);
+      const boundary = e.shiftKey ? stops[0] : stops.at(-1);
+      if (document.activeElement === boundary || document.activeElement === modal) {
+        e.preventDefault();
+        (e.shiftKey ? stops.at(-1) : stops[0])?.focus();
+      }
+    };
     backdrop.replaceChildren(modal);
     backdrop.hidden = false;
-    backdrop.onclick = e => { if (e.target === backdrop) close(); };
+    modal.showModal();
     return close;
   }
 
@@ -1022,6 +1064,7 @@
   function openNewCardDialog() {
     const nameIn = el('input');
     nameIn.type = 'text';
+    nameIn.autofocus = true;
     nameIn.value = '新角色';
     const styleSel = makeSelect([
       ['immersive', '沉浸文学正剧卡（推荐）'],
@@ -1211,8 +1254,7 @@
     head1.append(el('span', '本地工程'));
     importBlock.append(head1);
 
-    const newBtn = makeBtn('+ 新建角色卡工程', () => openNewCardDialog(), 'cs-btn cs-btn-primary');
-    newBtn.style.width = '100%';
+    const newBtn = makeBtn('新建角色卡', openNewCardDialog, 'cs-btn cs-new-card');
     importBlock.append(newBtn);
 
     const fileInput = el('input');
@@ -1220,7 +1262,8 @@
     fileInput.accept = '.png,.charx,.json';
     fileInput.hidden = true;
 
-    const dropzone = el('div', '点击或拖入 .png / .charx / .json 角色卡自动解包编辑', 'cs-dropzone');
+    const dropzone = el('button', '点击或拖入 .png / .charx / .json 角色卡自动解包编辑', 'cs-dropzone');
+    dropzone.type = 'button';
     const handleCardFile = async file => {
       if (!file) return;
       dropzone.textContent = `正在分片导入 ${file.name}…`;
@@ -1253,7 +1296,8 @@
     pathRow.style.flexWrap = 'nowrap';
     const pathIn = el('input');
     pathIn.type = 'text';
-    pathIn.placeholder = '输入本机卡路径或工程目录…';
+    pathIn.setAttribute('aria-label', '角色卡文件或工程目录');
+    pathIn.placeholder = '输入文件或目录路径';
     const loadPathBtn = makeBtn('载入', async () => {
       const p = pathIn.value.trim();
       if (!p) throw Error('请输入本机角色卡文件或源码目录路径');
@@ -1355,10 +1399,8 @@
     card.append(
       el('h3', '角色卡与提案', 'cs-card-title'),
       el('p', '打开工程后，在此查看原稿、编辑设定和审阅 Agent 的建议。', 'cs-card-sub'),
-      el('div', '', 'cs-row')
+      makeBtn('新建角色卡', openNewCardDialog, 'cs-btn cs-btn-primary cs-new-card cs-editor-create')
     );
-    card.lastChild.style.marginTop = '12px';
-    card.lastChild.append(makeBtn('+ 立即新建角色卡', () => openNewCardDialog(), 'cs-btn cs-btn-primary'));
     container.append(card);
   }
 
@@ -1963,10 +2005,17 @@
     host.replaceChildren(head,scroll);
     if (!t) {
       const empty = el('div','','cs-welcome');
+      const actions = el('div', '', 'cs-welcome-actions');
+      actions.append(
+        makeBtn('新建角色卡', openNewCardDialog, 'cs-btn cs-btn-primary cs-new-card'),
+        makeBtn('打开已有工程', () => {
+          stepView('projects');
+          document.querySelector('#cs-sidebar .cs-dropzone')?.focus();
+        })
+      );
       empty.append(el('div','','cs-mark'), el('h2','从一个人物开始'),
         el('p','新建一张卡，或导入已有工程。Agent 会读取你选择的素材，提出可以逐条修改的草稿。'),
-        makeBtn('新建角色卡',openNewCardDialog,'cs-btn cs-btn-primary'),
-        makeBtn('打开已有工程',()=>stepView('projects'),'cs-btn cs-mobile-import'));
+        actions);
       scroll.append(empty);
       return;
     }
@@ -5393,7 +5442,7 @@
   window.addEventListener('keydown', e => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
-      if (state.card) {
+      if (state.card && !document.querySelector('.cs-modal[open]')) {
         saveCurrentProject(false).catch(err => showNotice(err.message, 'error'));
       }
     }

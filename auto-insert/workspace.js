@@ -3297,6 +3297,10 @@
     saveProject,deleteProject,openFolder,chooseFolder:()=>readFolder('choose'),refreshProject,refreshGlobalSkills,folderInfo:path=>folders.get(path),globalSkillsInfo,getGemStaticBundleInputs,beforeSend,namedInputs,
     changeLinkedFolder:(project,linked)=>readFolder(linked?'remove_link':'choose_link',project.root,true,project.folderKey,linked),skillsForContinuation,activeSkills,recordActiveSkill,buildSkillCatalog,formatRepoMap,syncRegistry:syncWorkspaceRegistry,flushDirtyRegistry:reconcileDirtyRegistryQueue,dirtyRegistryQueue:()=>JSON.parse(JSON.stringify(getDirtyQueue())),
     saveSkill,saveDiskSkill,deleteDiskSkill,deleteSkill,migrateLocalSkillsToDisk,isMigratedToLiveDisk,skillSlug,setProjectSkill,setArchived,skillLibrary,skillMention,activation,effectiveSkillMode,isSkillAlways,setSkillAlways,importSkill,exportSkill,newChat,original,capture,matchHuman,plan,rememberQuestions,get:(type,id)=>records.get(type+':'+id),
+    setFlowMode:mode=>{
+      const next={...settings(),ideFlow:mode==='ide',fold:mode==='fold'};
+      return write('view',next).then(()=>{void pushPrefsToRegistry({view:next});});
+    },
     setFold:fold=>{const next={...settings(),fold:Boolean(fold)};return write('view',next).then(res=>{void pushPrefsToRegistry({view:next});return res;});},
     setIdeFlow:ideFlow=>{const next={...settings(),ideFlow:Boolean(ideFlow)};return write('view',next).then(res=>{void pushPrefsToRegistry({view:next});return res;});},onChange:(fn,scope='all')=>listeners.set(fn,scope),get hasPending(){return !!pending;},
     get draftSessionToken(){return draftSessionToken;},get draftSession(){return draftSession?{...draftSession}:null;},

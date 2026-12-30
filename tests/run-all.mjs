@@ -61,6 +61,7 @@ const TESTS = [
   'tests/test-token-saver.mjs',
   'tests/test-ide-upgrades.mjs',
   'tests/test-protocol-policy-baseline.mjs',
+  'tests/test-auto-plan-intent.mjs',
   'tests/test-minimal-workbench.mjs',
   'tests/test-sillytavern-skill.mjs'
 ];

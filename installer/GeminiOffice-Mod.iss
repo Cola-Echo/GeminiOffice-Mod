@@ -3,7 +3,7 @@
 
 [Setup]
 AppName=Gemini 本地办公 Mod
-AppVersion=1.0.0
+AppVersion=1.1.0
 DefaultDirName={localappdata}\GeminiOffice-Mod
 DefaultGroupName=Gemini 本地办公 Mod
 OutputDir=..\dist

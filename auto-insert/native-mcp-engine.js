@@ -3528,6 +3528,12 @@
     });
     return {bar,sr,primary,pause,stop,more,summary,label,extra,observer};
   }
+  function taskSurfaceProjectId(task,ws){
+    if(task.projectId)return task.projectId;
+    if(!task.project)return '';
+    // Older journals and swarm worktrees may carry a root but no workspace ID.
+    return repairProjectMatches(task,ws)?ws.projectId():null;
+  }
   function surface(){
     syncHostDataset();
     document.getElementById('go-native-controls')?.remove();
@@ -3546,10 +3552,11 @@
       renderActions(runView,current,phase,actions,notice);
     }
     const task=current||(state?.stopped&&!leaseObserver&&isOwnerOnCurrentRoute(state)?state:null);
-    if(task?.runId&&ownsPage()){
+    const projectId=task?.runId?taskSurfaceProjectId(task,globalThis.GeminiOfficeWorkspace):null;
+    if(projectId!==null&&ownsPage()){
       const control=show&&runView.pause.parentNode&&runView.pause.onclick?runView.pause:null;
       globalThis.GeminiOfficeIDE?.updateTask({
-        runId:task.runId,projectId:task.project,round:task.round,title:task.intent,
+        runId:task.runId,projectId,round:task.round,title:task.intent,
         phase:task.stopped?'stopped':task.phase,notice,detail:lastStatus,
         plan:task.activePlan,sessions:task.activePtySessions,
         controlLabel:control?.title,onControl:control?.onclick
@@ -3844,8 +3851,11 @@
     if(!state||!state.project)return;
     if(routeHint&&state.route!==routeHint&&location.pathname!==routeHint)return;
     state.project='';
+    // Keep projectId/projectBinding for the existing execution scope checks.
     delete state.projectFromJournal;
+    delete state.initialPlan;
     state.activePlan=null;
+    queueRunSurface(state);
     if(state.grant)state.grant={...state.grant,project:''};
     void save().catch(()=>{});
   }
@@ -5294,7 +5304,51 @@
     if(call.input_refs!==undefined)parts.push(call.input_refs,call.raw_args||null);
     return JSON.stringify(parts);
   }
+  function planChatKey(owner,call,chatSessionId){
+    // A new task in the same chat must not overwrite or inherit the previous
+    // task's plan. Use the run scope for automatic creation and its updates.
+    const key='run:'+owner.runId;
+    const creating=owner.initialPlan&&call.args?.steps?.length&&(!call.args.action||call.args.action==='set');
+    return owner.runId&&(creating||owner.activePlan?.chat_key===key)?key:chatSessionId;
+  }
+  function mayTrackPlan(owner){
+    if(!catalog||owner.cancelledAfter||owner.stopped||owner.readbackOnlyRound===owner.round||
+       !protocol.canRecordPlan(owner.intent,owner.grant||{},catalog.tools,owner))return false;
+    const readOnly=catalog.readonly_operations;
+    if(readOnly&&(!Object.hasOwn(readOnly,'office.plan')||
+       readOnly['office.plan']?.action&&!readOnly['office.plan'].action.includes('set')))return false;
+    return toolAllowed(owner,'office.plan',{name:'office.plan',args:{action:'set'}});
+  }
+  // If the model goes straight to work on an explicit list, prepend only the
+  // plan metadata. The normal dispatcher still checks permissions and journals
+  // its receipt. Reuse the ID on DOM rescans, retries and checkpoint recovery.
+  function withInitialPlan(owner,calls,packet){
+    const draft=owner.initialPlan;
+    if(!draft||!calls.length)return calls;
+    if(!draft.id){
+      if(owner.activePlan||Object.keys(owner.calls).length||!mayTrackPlan(owner)||
+         calls.length>=MAX_CALLS_PER_ROUND||calls.some(c=>c.conflictingId||c.name==='office.plan'||
+           c.name==='office.ask_user'||c.name==='office.batch'&&Array.isArray(c.args?.steps)&&
+           c.args.steps.some(step=>['plan','office.plan','ask_user','office.ask_user'].includes(step?.tool)))||
+         !calls.some(c=>c.name!=='office.tool_help'&&catalog.tools.some(t=>t.name===c.name)&&toolAllowed(owner,c.name,c)))return calls;
+      // A streamed response can still include a real plan or a clarification.
+      if(!packet.stable)return null;
+      if(packet.hasMalformed||packet.hasUnclosed||pendingSteers(owner).length)return calls;
+      draft.id='todo_'+crypto.randomUUID().replaceAll('-','').slice(0,12);
+    }
+    if(calls.some(c=>c.id===draft.id))return calls;
+    return [{id:draft.id,name:'office.plan',args:{action:'set',steps:draft.steps,expected_revision:'absent'}},...calls];
+  }
   async function readyWave(owner,calls,stable){
+    // Reads normally run first. Let an independent opening plan settle before
+    // scheduling them, even when the plan and reads share one streamed block.
+    const planIndex=owner.initialPlan?calls.findIndex(c=>c.name==='office.plan'):0;
+    const opening=calls[planIndex];
+    if(opening?.name==='office.plan'&&opening.args?.steps?.length&&(!opening.args.action||opening.args.action==='set')&&
+       !opening.depends_on?.length&&!opening.input_refs&&!owner.activePlan?.steps?.length&&owner.calls[opening.id]?.phase!=='done'&&
+       calls.slice(0,planIndex).every(c=>protocol.pure(c,catalog)&&c.name!=='office.ask_user')){
+      calls=[opening];
+    }
     const currentCatalog=catalog,scope=pageCatalogScope(),epoch=catalogEpoch,round=owner.round;
     const maxConcurrent=resolveWaveMaxConcurrency(currentCatalog);
     const opts={stable,maxConcurrent,catalog:currentCatalog,project:owner.project,environment:currentCatalog.environment,
@@ -5501,7 +5555,7 @@
   }
   function dispatchReadWave(waveCalls,owner,response,track,stable,waveOpts={}){
     if(interruptBarrier(owner)||pendingSteers(owner).length)return false;
-    const currentCatalog=catalog;
+    const currentCatalog=catalog,projectAtIssue=owner.project;
     const isMultiWave=waveOpts?.multiWave===true;
     if(!isExecuteWaveV2()||currentCatalog?.capabilities?.execute_wave!==true||waveCalls.length<2)return false;
     if(owner.waveFallbackRound===owner.round)return false;
@@ -5544,7 +5598,7 @@
       if(protocol.documentSearchScope(call,owner,schema))input.content_scope='text_and_documents';
       if(!call.name.startsWith('ext.')&&schema.properties?.project_root&&owner.project&&!input.project_root)input.project_root=owner.project;
       if(call.name==='office.plan'){
-        if(schema.properties?.chat_key)input.chat_key=chatSessionId;
+        if(schema.properties?.chat_key)input.chat_key=planChatKey(owner,call,chatSessionId);
         if(schema.properties?.run_id&&!input.run_id&&owner.runId)input.run_id=owner.runId;
         if(schema.properties?.fallback_chat_key&&!input.fallback_chat_key){
           const priorKey=[...(owner.priorChatRoutes||[]),...(owner.chatRoutes||[])]
@@ -5748,7 +5802,7 @@
           if(r.ok!==false&&parsedReceipt&&typeof parsedReceipt==='object'){
             const hostBaseline=extractHostBaseline(r,parsedReceipt);
             await recordOutputEvidence(owner,item.call,parsedReceipt,undefined,hostBaseline);
-            if(item.call.name==='office.plan'){
+            if(item.call.name==='office.plan'&&parsedReceipt.ok!==false&&owner.project===projectAtIssue){
               const incomingWm=mergeWorkingMemory(owner.workingMemory,parsedReceipt.working_memory||parsedReceipt.memory||item.input.working_memory||item.input.memory);
               if(incomingWm)owner.workingMemory=incomingWm;
               if(Array.isArray(parsedReceipt.steps)){
@@ -5758,6 +5812,7 @@
                   ...(owner.workingMemory?{working_memory:owner.workingMemory}:{}),
                   steps:parsedReceipt.steps.slice(0,256).map(s=>({...s,step:String(s?.step||'').slice(0,500),status:String(s?.status||'pending')}))
                 };
+                queueRunSurface(owner);
               }
             }else if(item.call.name==='office.project_context'&&parsedReceipt.ok!==false){
               const loadedSkillDoc=detectLoadedSkillDoc(item.input,parsedReceipt);
@@ -5926,6 +5981,7 @@
   }
   async function execute(call,owner,response,track=false,resumeId=null,recoverEntry=null,sendWrite=null){
     if(interruptBarrier(owner)||pendingSteers(owner).length)return;
+    const projectAtIssue=owner.project;
     const signature=packetSignature(call),effectSignature=JSON.stringify([call.name,call.args]);
     recoverEntry??=Object.values(owner.pendingEffects||{}).find(e=>e.operation_id&&(e.signature===signature||e.effectSignature===effectSignature||e.signature===effectSignature)&&e.project===owner.project);
     let descriptor=catalog?.tools.find(t=>t.name===call.name),schema=descriptor?.inputSchema;
@@ -6043,7 +6099,7 @@
         releaseCuaHud(owner);
       }
       if(call.name==='office.plan'){
-        if(schema.properties?.chat_key)input.chat_key=chatSessionId;
+        if(schema.properties?.chat_key)input.chat_key=planChatKey(owner,call,chatSessionId);
         if(schema.properties?.run_id&&!input.run_id&&owner.runId)input.run_id=owner.runId;
         if(schema.properties?.fallback_chat_key&&!input.fallback_chat_key){
           const priorKey=[...(owner.priorChatRoutes||[]),...(owner.chatRoutes||[])]
@@ -6293,13 +6349,13 @@
       if(r.ok!==false&&parsedReceipt&&typeof parsedReceipt==='object'){
         const hostBaseline=extractHostBaseline(r,parsedReceipt);
         if(!observeFirst)await recordOutputEvidence(owner,call,parsedReceipt,recoverEntry?.outputBefore||issued.outputBefore,hostBaseline);
-        if(call.name==='office.plan'){
+        if(call.name==='office.plan'&&parsedReceipt.ok!==false&&owner.project===projectAtIssue){
           const incomingWm=mergeWorkingMemory(owner.workingMemory,parsedReceipt.working_memory||parsedReceipt.memory||input.working_memory||input.memory);
           if(incomingWm)owner.workingMemory=incomingWm;
           if(input.action==='clear'||parsedReceipt.cleared){
             owner.activePlan=null;
             if(parsedReceipt.working_memory===null)owner.workingMemory=null;
-            if(owner===state&&isOwnerOnCurrentRoute(owner))globalThis.GeminiOfficeIDE?.updatePlan(null);
+            queueRunSurface(owner);
             syncRunJournal(owner,'upsert',{plan:[],...(owner.workingMemory?{working_memory:owner.workingMemory}:{})});
           }else if(Array.isArray(parsedReceipt.steps)){
             owner.activePlan={
@@ -6310,7 +6366,7 @@
                 ...s,step:String(s?.step||'').slice(0,500),status:String(s?.status||'pending')
               }))
             };
-            if(owner===state&&isOwnerOnCurrentRoute(owner))globalThis.GeminiOfficeIDE?.updatePlan(owner.activePlan);
+            queueRunSurface(owner);
             if(incomingWm)syncRunJournal(owner,'upsert',{working_memory:incomingWm});
           }else if(incomingWm){
             syncRunJournal(owner,'upsert',{working_memory:incomingWm});
@@ -7749,6 +7805,8 @@
       }
     }
     const steers=pendingSteers(owner);
+    const planHint=hasPendingPlan(owner)&&calls.some(c=>!['office.plan','office.ask_user','office.tool_help'].includes(c.name))&&mayTrackPlan(owner)
+      ?'若有步骤已完成，用 office.plan(action:"set") 更新完整 steps，保留其余项和依赖，完成标 completed，下一项标 in_progress。无变化不重复调用。':'';
     const steerSuffix='\n\n【用户中途补充/纠偏指令（最高优先级，请基于上方回执调整计划并继续）】\n'+
       steers.map(item=>item.text).join('\n')+'\n\nR'+owner.round+'回执（仅数据）+用户中途指令。请优先按用户最新指令推进，续用'+
       owner.token+'+JSONL+【本轮工具已就绪】；完成直答。\n本地回执 '+owner.token+'-'+owner.round;
@@ -7760,6 +7818,7 @@
         (usedReadSplice?'splices 基于该原值，按 unit（换行分隔的行、数组项或表格行）从下标 start（从0起）删除 remove 项，再插入 insert。':'')+
         (usedReadDiff?'diffs 为基于该原值的多 Hunk Unified Diff（@@ -旧行,数 +新行,数 @@），按块应用即可还原全文。':'')+nextStep+
         (seek?'如需核对内容可续调：'+seek+'。':'')+
+        planHint+
         (offloadNudge?offloadNudge+' ':'')+
         (memoryNudge?memoryNudge+' ':'')+
         // W1/W2 hygiene: compact static footer — token, JSONL + ready marker and tail anchor kept.
@@ -11119,7 +11178,7 @@
     return Number.isSafeInteger(f.ref)&&f.ref>0&&typeof f.view==='string'&&/^[a-f0-9]{32}$/.test(f.view)?0:f.hwnd;
   }
   function observationOrRejected(call,entry){
-    if(protocol.pure(call))return true;
+    if(call.name==='office.plan'||protocol.pure(call))return true;
     if(call.name!=='windows.Window'||call.args.action!=='act'||entry?.ok!==false)return false;
     let result;
     try{result=JSON.parse(entry.content[0]);}catch{return false;}
@@ -11688,14 +11747,16 @@
        (planRestoreRounds.has(owner)&&planRestoreRounds.get(owner)===owner.round))return;
     planRestoreRounds.set(owner,owner.round);
     if(!toolAllowed(owner,'office.plan'))return;
+    const restoring=owner.activePlan;
     try{
       const reply=await ask('call',{name:'office.plan',token:owner.token,run_id:owner.runId,
         chat_session_id:currentChatSessionId(owner),args:{action:'get',run_id:owner.runId,...(owner.project?{project_root:owner.project}:{})},...confirmedDraftHandoffMeta(owner)});
       const plan=JSON.parse(reply?.content?.[0]||'{}');
-      if(plan.exists&&plan.run_id===owner.runId&&Array.isArray(plan.steps)){
+      if(owner.activePlan===restoring&&!owner.stopped&&plan.exists&&plan.run_id===owner.runId&&Array.isArray(plan.steps)){
         const wm=mergeWorkingMemory(owner.workingMemory,plan.working_memory||plan.memory);
         if(wm)owner.workingMemory=wm;
         owner.activePlan={format:2,steps:plan.steps,revision:plan.revision,explanation:plan.explanation,chat_key:plan.chat_key,...(wm?{working_memory:wm}:{})};
+        queueRunSurface(owner);
       }
     }catch{}
   }
@@ -12197,6 +12258,7 @@
         consumePostedSteers(owner,pending?.steerIds);
         if(owner.pendingCatalogDelta && pending?.catalogDeltaVersion===catalog?.catalog_version)delete owner.pendingCatalogDelta;
         owner.round++;
+        delete owner.initialPlan;
         void swarmClient()?.syncTelemetry?.();
         owner.roundTurnId=makeTurnId(owner);
         const nextMetric=getRoundMetric(owner,owner.round,false);
@@ -12359,6 +12421,8 @@
       calls=await scopeWindowRequests(owner,calls);
       if(state!==owner||owner.stopped)return;
     }
+    calls=withInitialPlan(owner,calls,packed);
+    if(!calls)return;
     rememberRoundPackets(owner,calls,(stable||hasMarker&&calls.every(protocol.pure))&&!hasMalformed,hasUnclosed);
     if(!hasUnclosed&&!hasMalformed&&!isGenerating(pair.response)&&!isNetActive()&&queryContains(pair.row,owner.anchor)){
       const restored=restoreRoundPackets(owner,calls);
@@ -12884,7 +12948,7 @@
             if(canContinuePartial&&hasPendingPlan(owner)&&!shorthand&&!isAsk&&!rawAsk&&
                (!isPlanTainted||taintedAllowsReadOnlyPlan)&&!owner.cancelledAfter&&!owner.riskBlocked&&
                owner.lastReceiptOutcome!=='failed'&&!protocol.reportsTaskFailure(answer)&&
-               catalog?.tools?.some(t=>t.name==='office.plan')&&
+               mayTrackPlan(owner)&&
                (!catalog?.readonly_operations||!protocol.requestsOutputWrite(owner.intent||''))&&
                (!Number.isFinite(owner.roundLimit)||owner.round<=owner.roundLimit)&&
                connection==='ready'&&!receiptDialogOpen()&&pair.row===lastTaskRow()&&editor()&&!text(editor())&&!attachments().length){
@@ -13998,8 +14062,14 @@
     }
     const nextCatalogSnapshot=typeof protocol.catalogSnapshot==='function'?protocol.catalogSnapshot(found,allowed,{readonlyHelpers,explicitOnly:grant.explicitOnly}):null;
     const activeViewMode=effectiveToolViewMode();
+    const sameRun=state&&state.runId===runId&&state.project===project;
+    const carriedPlan=carriedNotes?.plan||followup?.activePlan||(sameRun?state.activePlan:null)||null;
+    let initialPlan=null;
     const guideOpts={
       humanTurn:true,
+      hasPlan:!!carriedPlan,continuing:!!(followup||options.continuation||options.carriedRunId||sameRun),
+      skipPlanning:!!(options.swarmAuto||swarmIdent||followup?.needsRecoveryRead||followup?.generationError&&followup.totalCalls>0),
+      onInitialPlan:steps=>{initialPlan={steps};},
       ...(prevCatalogSnapshot?{prevCatalogSnapshot}:{}),
       ...(readonlyHelpers.length?{readonlyHelpers}:{}),
       toolViewMode:activeViewMode,
@@ -14052,7 +14122,6 @@
       fullText=(contextTail?contextTail.trimStart()+'\n\n':'')+original+local+quickFallbackBlock+suffix;
     }
     const turn1Split={staticChars,dynamicChars:first?fullText.length-(frame?staticChars:0):0};
-    const sameRun=state&&state.runId===runId&&state.project===project;
     const externalTools=found.tools.filter(t=>t.name.startsWith('ext.') && t.catalog_version);
     let priorExternal=sameRun||followup?(state?.externalVersions||{}):null;
     if(options.carriedRunId && !sameRun && externalTools.length){
@@ -14060,7 +14129,6 @@
       const checkpoint=previous?.checkpoint;
       priorExternal=checkpoint?.runId===runId && checkpoint.projectBinding===projectKey?checkpoint.externalVersions||{}:{};
     }
-    const carriedPlan=carriedNotes?.plan||followup?.activePlan||(sameRun?state.activePlan:null)||null;
     const carriedPty={};
     if(Array.isArray(carriedNotes?.ptySessions)){
       for(const s of carriedNotes.ptySessions)if(s?.session_id&&s.closed!==true)carriedPty[s.session_id]=s;
@@ -14229,6 +14297,7 @@
         const l2=h.l2Hash||(sameRun?state?.crossHandoffL2Hash:'')||(followup?.crossHandoffL2Hash||'');
         return {...(l1?{crossHandoffL1Hash:l1}:{}),...(l2?{crossHandoffL2Hash:l2}:{})};
       })(),
+      ...(initialPlan?{initialPlan}:{}),
       activePlan:carriedPlan,activePtySessions:carriedPty
     };
     if(resumeReadback)userTurn.readbackOnlyRound=userTurn.round;

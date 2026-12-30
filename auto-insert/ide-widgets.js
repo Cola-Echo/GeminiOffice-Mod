@@ -87,7 +87,7 @@
   function alignModalWrapToChat(wrap) {
     if (!wrap) return () => {};
     const sync = () => {
-      const composerEl = document.querySelector('input-area-v2, .input-area, rich-textarea');
+      const composerEl = document.querySelector('input-area-v2, input-area-v3, .input-area, [data-node-type="input-area"], rich-textarea');
       const rect = composerEl?.getBoundingClientRect?.();
       if (rect && rect.width >= 240 && rect.top > 120) {
         const cx = Math.round(rect.left + rect.width / 2);
@@ -110,7 +110,9 @@
     sync();
     window.addEventListener('resize', sync);
     const timer = setInterval(sync, 600);
+    if (livePlan) scheduleLayout();
     return () => {
+      if (livePlan) scheduleLayout();
       window.removeEventListener('resize', sync);
       clearInterval(timer);
     };
@@ -136,24 +138,36 @@
       card.dataset.needsInput = 'true';
       card.setAttribute('role', 'dialog');
       card.setAttribute('aria-modal', 'true');
+      const returnFocus = document.activeElement;
 
       const state = {
         tab: 0,
         answers: questions.map(q => ({
-          selected: q.multi ? [] : (q.options.find(o => o.recommended)?.label || ''),
+          selected: q.multi ? [] : '',
           otherChecked: false,
           otherText: ''
         }))
       };
 
+      const answered = st => st.otherChecked ? Boolean(st.otherText.trim()) : st.selected.length > 0;
       let settled = false;
       const finish = (skipped = false, aborted = false) => {
         if (settled) return;
+        if (!skipped && !aborted) {
+          const missing = state.answers.findIndex(st => !answered(st));
+          if (missing !== -1) {
+            state.tab = missing;
+            render(true);
+            return;
+          }
+        }
         settled = true;
         document.removeEventListener('keydown', onKey);
         signal?.removeEventListener?.('abort', onAbort);
         stopAlign();
+        const restoreFocus = card.contains(document.activeElement);
         backdrop.remove();
+        if (restoreFocus && returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
         if (aborted) {
           resolve({ ok: false, cancelled: true, error: '用户提问已取消或超时' });
           return;
@@ -173,7 +187,7 @@
             finalSel = list;
             answersObj[q.id] = list;
           } else {
-            finalSel = custom || st.selected || (q.options[0]?.label || '');
+            finalSel = custom || st.selected;
             answersObj[q.id] = finalSel;
           }
           return {
@@ -199,8 +213,8 @@
       signal?.addEventListener?.('abort', onAbort, { once: true });
       document.addEventListener('keydown', onKey);
 
-      const render = () => {
-        card.innerHTML = '';
+      const render = (invalid = false) => {
+        card.replaceChildren();
 
         // Header + tabs
         const head = el('div', 'go-ide-card-head');
@@ -208,6 +222,7 @@
         const closeBtn = el('button', 'go-ide-icon-btn', '×');
         closeBtn.type = 'button';
         closeBtn.title = '跳过';
+        closeBtn.setAttribute('aria-label', '跳过');
         closeBtn.addEventListener('click', e => { if (e.isTrusted) finish(true); });
         head.append(titleRow, closeBtn);
         card.appendChild(head);
@@ -217,9 +232,8 @@
           questions.forEach((q, idx) => {
             const t = el('button', 'go-ide-tab' + (idx === state.tab ? ' is-active' : ''), q.header);
             t.type = 'button';
-            const st = state.answers[idx];
-            const hasAns = q.multi ? (st.selected.length > 0 || (st.otherChecked && st.otherText.trim())) : Boolean(st.selected || (st.otherChecked && st.otherText.trim()));
-            if (hasAns && idx !== state.tab) t.classList.add('is-answered');
+            if (idx === state.tab) t.setAttribute('aria-current', 'step');
+            else if (answered(state.answers[idx])) t.classList.add('is-answered');
             t.addEventListener('click', () => { state.tab = idx; render(); });
             tabs.appendChild(t);
           });
@@ -228,6 +242,7 @@
 
         const q = questions[state.tab];
         const st = state.answers[state.tab];
+        card.setAttribute('aria-label', q.question);
 
         const qText = el('div', 'go-ide-q-text', q.question);
         if (q.multi) {
@@ -237,9 +252,8 @@
         card.appendChild(qText);
 
         const list = el('div', 'go-ide-opt-list');
-        q.options.forEach(opt => {
-          const active = q.multi ? st.selected.includes(opt.label) : (!st.otherChecked && st.selected === opt.label);
-          const item = el('button', 'go-ide-opt' + (active ? ' is-selected' : ''));
+        const items = q.options.map(opt => {
+          const item = el('button', 'go-ide-opt');
           item.type = 'button';
           const indicator = el('span', 'go-ide-opt-ind' + (q.multi ? ' is-check' : ' is-radio'));
           const body = el('div', 'go-ide-opt-body');
@@ -249,7 +263,8 @@
           body.appendChild(top);
           if (opt.description) body.appendChild(el('div', 'go-ide-opt-desc', opt.description));
           item.append(indicator, body);
-          item.addEventListener('click', () => {
+          item.addEventListener('click', e => {
+            if (!e.isTrusted) return;
             if (q.multi) {
               const i = st.selected.indexOf(opt.label);
               if (i >= 0) st.selected.splice(i, 1);
@@ -258,45 +273,69 @@
               st.otherChecked = false;
               st.selected = opt.label;
             }
-            render();
+            syncSelection();
           });
           list.appendChild(item);
+          return item;
         });
 
         // Built-in "其他" custom input option
-        const otherWrap = el('div', 'go-ide-opt go-ide-opt-other' + (st.otherChecked ? ' is-selected' : ''));
+        const otherWrap = el('div', 'go-ide-opt go-ide-opt-other');
         const otherHead = el('div', 'go-ide-opt-other-row');
         const otherInd = el('span', 'go-ide-opt-ind' + (q.multi ? ' is-check' : ' is-radio'));
+        const otherToggle = el('button', 'go-ide-btn-tonal');
+        otherToggle.type = 'button';
+        otherToggle.addEventListener('click', e => {
+          if (!e.isTrusted) return;
+          st.otherChecked = !st.otherChecked;
+          if (!q.multi) st.selected = '';
+          syncSelection();
+          if (st.otherChecked) otherInput.focus();
+        });
+        otherToggle.setAttribute('aria-label', '使用其他答案');
         const otherInput = document.createElement('input');
         otherInput.type = 'text';
         otherInput.className = 'go-ide-other-input';
+        otherInput.setAttribute('aria-label', '其他（自定义输入）');
         otherInput.placeholder = '其他（自定义输入）...';
         otherInput.value = st.otherText;
-        otherInput.addEventListener('focus', () => {
-          if (!st.otherChecked) {
-            st.otherChecked = true;
-            if (!q.multi) st.selected = '';
-            otherWrap.classList.add('is-selected');
-            list.querySelectorAll('.go-ide-opt:not(.go-ide-opt-other)').forEach(n => {
-              if (!q.multi) n.classList.remove('is-selected');
-            });
+        const error = el('div', 'go-ide-answer-error');
+        error.setAttribute('role', 'alert');
+        function syncSelection() {
+          items.forEach((item, index) => {
+            const label = q.options[index].label;
+            const active = q.multi ? st.selected.includes(label) : st.selected === label;
+            item.classList.toggle('is-selected', active);
+            item.setAttribute('aria-pressed', String(active));
+          });
+          otherWrap.classList.toggle('is-selected', st.otherChecked);
+          otherToggle.setAttribute('aria-pressed', String(st.otherChecked));
+          otherToggle.textContent = st.otherChecked ? '取消' : '选用';
+          if (answered(st)) {
+            error.textContent = '';
+            otherInput.removeAttribute('aria-invalid');
           }
-        });
+        }
+        // Focusing the textbox only moves focus. Typing or toggling is an explicit choice.
         otherInput.addEventListener('input', () => {
           st.otherText = otherInput.value;
-          st.otherChecked = Boolean(otherInput.value.trim());
+          st.otherChecked = true;
+          if (!q.multi) st.selected = '';
+          syncSelection();
         });
         otherInput.addEventListener('keydown', e => {
-          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+          if (e.isTrusted && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
             e.preventDefault();
+            e.stopPropagation();
             if (state.tab < questions.length - 1) { state.tab++; render(); }
             else finish(false);
           }
         });
-        otherHead.append(otherInd, otherInput);
+        otherHead.append(otherInd, otherInput, otherToggle);
         otherWrap.appendChild(otherHead);
         list.appendChild(otherWrap);
-        card.appendChild(list);
+        card.append(list, error);
+        syncSelection();
 
         // Footer actions
         const foot = el('div', 'go-ide-card-foot');
@@ -324,6 +363,14 @@
         }
         foot.append(skipBtn, rightBtns);
         card.appendChild(foot);
+        if (invalid) {
+          const needsText = st.otherChecked || !items.length;
+          error.textContent = needsText ? '请输入其他答案，或选择跳过。' : '请先选择或填写答案，或选择跳过。';
+          if (needsText) otherInput.setAttribute('aria-invalid', 'true');
+          (needsText ? otherInput : items[0]).focus();
+        } else if (card.isConnected) {
+          (items[0] || otherInput).focus();
+        }
       };
 
       render();
@@ -877,6 +924,7 @@
     width: Math.max(220, Math.min(440, parseInt(readPref(DOCK_WIDTH_KEY, '272'), 10) || 272)),
     diffMode: readPref(DIFF_MODE_KEY, 'split') === 'unified' ? 'unified' : 'split',
     projectRoot: '',
+    projectId: '',
     source: '',
     files: [],
     versions: [],
@@ -2292,15 +2340,12 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 4. Compact Status HUD, Live Steps Bar, PTY Terminal Drawer, Slash `/` & `@` Context Menu
+  // 4. Compact Status HUD, Inline Checklist, PTY Terminal Drawer, Slash `/` & `@` Context Menu
   // ---------------------------------------------------------------------------
-  const STEPS_BAR_ID = 'go-live-steps';
   const PTY_DRAWER_ID = 'go-pty-drawer';
 
   const ideModeState = {
     activeMode: '', // '' | 'plan' | 'goal'
-    planExpanded: false,
-    planDismissedRev: null,
     activePlan: null
   };
 
@@ -2364,8 +2409,7 @@
     taskState.undone.clear();
     Object.assign(taskState, { runId: '', title: '', phase: '', detail: '', notice: '', round: 0, controlLabel: '', onControl: null });
     ideModeState.activePlan = null;
-    ideModeState.planDismissedRev = null;
-    renderLiveStepsBar();
+    renderLivePlan();
     if (taskState.dom) {
       taskState.dom.control.hidden = true;
       taskState.dom.scroll.scrollTop = 0;
@@ -2376,7 +2420,7 @@
   function updateTask(next) {
     const ws = globalThis.GeminiOfficeWorkspace;
     if (ws?.loaded && (next.projectId || '') !== ws.projectId()) return;
-    if (location.pathname !== editDockState.lastRoute) syncWorkspaceAndDock();
+    if (location.pathname !== editDockState.lastRoute || (ws?.loaded && ws.projectId() !== editDockState.projectId)) syncWorkspaceAndDock();
     const changed = taskState.runId !== next.runId;
     if (changed) {
       resetTask();
@@ -2385,7 +2429,10 @@
     }
     const newTitle = !taskState.title && next.title;
     if (newTitle) taskState.title = String(next.title).trim().slice(0, 120);
-    if (next.plan !== ideModeState.activePlan && next.plan?.steps) updatePlan(next.plan);
+    if ('plan' in next) {
+      const plan = next.plan?.steps?.length ? next.plan : null;
+      if (plan !== (ideModeState.activePlan?.source || null)) updatePlan(plan);
+    }
     if (taskState.onControl && !next.onControl && taskState.dom) taskState.dom.control.hidden = true;
     taskState.onControl = next.onControl;
     if (!changed && !newTitle && taskState.phase === next.phase && taskState.round === next.round && taskState.notice === next.notice &&
@@ -2594,17 +2641,17 @@
     const feedback = el('p', 'go-task-feedback');
     feedback.setAttribute('role', 'status');
     scroll.append(title, detail, feedback);
-    const section = (caption, cls) => {
+    const section = (caption, cls, tag = 'div') => {
       const box = el('section', 'go-task-section');
       const heading = el('h3', '', caption);
       const count = el('span', 'go-task-count');
-      const list = el('div', cls);
+      const list = el(tag, cls);
       heading.append(count);
       box.append(heading, list);
       scroll.append(box);
       return { box, heading, count, list };
     };
-    const plan = section('任务计划', 'go-task-plan');
+    const plan = section('待办清单', 'go-task-plan', 'ul');
     const steps = section('最近步骤', 'go-task-steps');
     const edits = section('文件改动', 'go-task-edits');
     const problems = section('检查结果', 'go-task-problems');
@@ -2643,13 +2690,14 @@
     for (const old of previous.values()) old.remove();
   }
 
+  const stepLabels = { pending: '待执行', in_progress: '进行中', running: '进行中', waiting: '待确认', failed: '失败', error: '失败', blocked: '受阻', skipped: '跳过', completed: '完成', done: '完成' };
+
   function taskStepRow(step, node) {
     const row = node || el('div', 'go-task-step');
     if (!node) row.append(el('i', 'go-live-step-dot'), el('span', 'go-task-step-text'), el('small'));
     if (row.dataset.status !== step.status) row.dataset.status = step.status;
     setText(row.children[1], step.step || [step.verb, step.detail].filter(Boolean).join(' · '));
-    const labels = { pending: '待执行', in_progress: '进行中', running: '进行中', waiting: '待确认', failed: '失败', error: '失败', blocked: '受阻', skipped: '跳过', completed: '完成', done: '完成' };
-    setText(row.lastChild, step.ms != null && step.status === 'done' ? (step.ms / 1000).toFixed(1) + ' 秒' : labels[step.status] || step.status);
+    setText(row.lastChild, step.ms != null && step.status === 'done' ? (step.ms / 1000).toFixed(1) + ' 秒' : stepLabels[step.status] || step.status);
     return row;
   }
 
@@ -2733,11 +2781,11 @@
     setText(dom.detail, taskState.detail || '');
     dom.control.toggleAttribute('hidden', !taskState.onControl);
     setText(dom.control, taskState.controlLabel || '');
-    const plan = ideModeState.activePlan?.steps || null;
+    const plan = ideModeState.activePlan;
     if (dom.plan.source !== plan) {
       dom.plan.source = plan;
-      syncTaskRows(dom.plan, (plan || []).map((step, key) => ({ ...step, key, status: normalizeStepStatus(step.status) })), taskStepRow);
-      setText(dom.plan.count, !plan ? '' : plan.filter(s => ['completed', 'skipped'].includes(normalizeStepStatus(s.status))).length + '/' + plan.length);
+      syncTaskRows(dom.plan, plan?.rows || [], planRow);
+      setText(dom.plan.count, plan?.summary || '');
     }
     const steps = [...taskState.steps.values()].slice(-8).reverse();
     syncTaskRows(dom.steps, steps, taskStepRow);
@@ -2780,97 +2828,175 @@
   }
 
   function syncComposerOverlays() {
-    const box = document.getElementById(STEPS_BAR_ID);
     const drawer = taskState.open ? taskState.dom.drawer : ptyState.open ? ptyState.dom.drawer : null;
-    if (!drawer && (!box || box.hidden)) return;
+    if (!drawer) return;
     const rect = document.querySelector('input-area-v2, .input-area, rich-textarea')?.getBoundingClientRect();
     const aboveInput = rect && rect.width >= 240 && rect.top > 100;
-    const bounds = drawer?.getBoundingClientRect();
-    const overlap = bounds && aboveInput && bounds.left < rect.right + 8 && bounds.right > rect.left - 8;
+    const bounds = drawer.getBoundingClientRect();
+    const overlap = aboveInput && bounds.left < rect.right + 8 && bounds.right > rect.left - 8;
     const bottom = aboveInput ? Math.max(16, Math.round(innerHeight - rect.top) + 10) : 104;
-    if (drawer) drawer.style.setProperty('--go-drawer-bottom', (overlap ? Math.max(68, Math.min(bottom, innerHeight - 190)) : 68) + 'px');
-    if (!box || box.hidden) return;
-    box.style.left = aboveInput ? Math.round(rect.left + rect.width / 2) + 'px' : '50%';
-    box.style.bottom = bottom + 'px';
-    box.style.width = aboveInput ? Math.min(680, Math.max(280, Math.round(rect.width - 8))) + 'px' : '';
-    const steps = box.getBoundingClientRect();
-    const covered = [...openDrawers].some(panel => {
-      const area = panel.drawer.getBoundingClientRect();
-      return area.left < steps.right && area.right > steps.left && area.top < steps.bottom && area.bottom > steps.top;
-    });
-    box.style.visibility = overlap || covered ? 'hidden' : '';
+    drawer.style.setProperty('--go-drawer-bottom', (overlap ? Math.max(68, Math.min(bottom, innerHeight - 190)) : 68) + 'px');
   }
 
   function normalizeStepStatus(raw) {
-    const status = String(raw || 'pending').toLowerCase();
-    if (['done', 'complete', 'completed'].includes(status)) return 'completed';
-    if (['running', 'active', 'in_progress'].includes(status)) return 'in_progress';
+    const status = String(raw || '').trim().toLowerCase();
+    if (['done', 'complete', 'completed', 'finished'].includes(status)) return 'completed';
+    if (['running', 'active', 'in_progress', 'working'].includes(status)) return 'in_progress';
     if (['failed', 'error'].includes(status)) return 'failed';
-    return ['blocked', 'skipped'].includes(status) ? status : 'pending';
+    return ['waiting', 'blocked', 'skipped'].includes(status) ? status : 'pending';
   }
 
-  function renderLiveStepsBar() {
-    let box = document.getElementById(STEPS_BAR_ID);
+  // Restored plans can contain aggregate notes instead of individual steps.
+  function planView(source) {
+    const steps = Array.isArray(source?.steps) ? source.steps : [];
+    const rows = steps.filter(s => typeof s?.step === 'string' && s.step.trim()).map((s, index) => ({
+      key: s.id ? 'step:' + s.id : index, step: s.step.trim(), status: s.summary ? 'summary' : normalizeStepStatus(s.status)
+    }));
+    if (!rows.length) return null;
+    const counts = { completed: 0, skipped: 0, failed: 0, blocked: 0, in_progress: 0, waiting: 0, pending: 0 };
+    let total = 0;
+    if (rows.some(row => row.status === 'summary')) {
+      counts.completed = Number(source.completedCount) || 0;
+      counts.skipped = Number(source.skippedCount) || 0;
+      total = counts.completed + counts.skipped + (Number(source.hiddenPendingCount) || 0);
+    }
+    for (const row of rows) {
+      if (row.status === 'summary') continue;
+      counts[row.status]++;
+      total++;
+    }
+    const count = '完成 ' + counts.completed + '/' + total;
+    const summary = [count, counts.skipped && '跳过 ' + counts.skipped, counts.failed && '失败 ' + counts.failed,
+      counts.blocked && '受阻 ' + counts.blocked].filter(Boolean).join(' · ');
+    return { source, rows, count, summary };
+  }
+
+  // Read-only status marks. Only a completed plan step gets a check.
+  const stepMarks = {
+    completed: 'M4 10l4 4 8-8', in_progress: 'M10 2a8 8 0 1 1-8 8',
+    waiting: 'M7 6v8m6-8v8', skipped: 'M5 10h10', blocked: 'M10 5v6m0 3v.1', failed: 'M6 6l8 8m0-8l-8 8'
+  };
+
+  function planRow(step, node) {
+    const row = node || el('li', 'go-live-step-item');
+    if (!node) {
+      const mark = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      mark.setAttribute('viewBox', '0 0 20 20');
+      mark.setAttribute('aria-hidden', 'true');
+      mark.append(document.createElementNS(mark.namespaceURI, 'path'));
+      row.append(mark, el('span', 'go-live-step-text'), el('span', 'go-live-step-status'));
+    }
+    if (row.dataset.status !== step.status) {
+      row.dataset.status = step.status;
+      row.firstChild.firstChild.setAttribute('d', stepMarks[step.status] || '');
+      setText(row.lastChild, stepLabels[step.status] || '');
+    }
+    setText(row.children[1], step.step);
+    return row;
+  }
+
+  let livePlan = null;
+  function createLivePlan() {
+    const box = el('section', 'go-live-steps');
+    box.id = 'go-live-steps';
+    box.dataset.goUi = '';
+    box.setAttribute('aria-label', '待办清单');
+    const heading = el('div', 'go-live-steps-heading');
+    const count = el('span', 'go-live-steps-count');
+    count.setAttribute('role', 'status');
+    count.setAttribute('aria-atomic', 'true');
+    const list = el('ul', 'go-live-steps-list');
+    list.setAttribute('role', 'list');
+    heading.append(el('strong', '', '待办清单'), count);
+    box.append(heading, list);
+    const observer = new MutationObserver(records => {
+      if (!box.isConnected || livePlan?.history || records.some(change =>
+        !change.target.closest?.('[data-go-ui],model-response,rich-textarea') &&
+        [...change.addedNodes].some(node => node.nodeType === 1))) scheduleLayout();
+    });
+    return { box, count, list, observer };
+  }
+
+  // Stay outside model-response and conversation rows. They are folded and recycled by the host.
+  function mountLivePlan() {
+    const { box, observer } = livePlan;
+    const selectors = globalThis.GeminiOfficeDOM || globalThis.GeminiOfficeWorkspace?.dom || {};
+    const chat = document.querySelector(selectors.chatWindow || 'chat-window') || document.querySelector('main') || document;
+    const history = chat.querySelector(selectors.chatHistory || '.chat-history') ||
+      chat.querySelector('infinite-scroller[data-test-id="chat-history-container"],#chat-history,chat-history');
+    const rows = (history || chat).querySelectorAll(selectors.conversationRow || '.conversation-container');
+    let anchor = rows[rows.length - 1];
+    if (history && anchor) {
+      while (anchor.parentElement !== history) anchor = anchor.parentElement;
+    }
+    const composer = chat.querySelector(selectors.composer || 'input-area-v2,input-area-v3,.input-area,[data-node-type="input-area"]');
+    const parent = history || anchor?.parentElement || composer?.parentElement;
+    const follow = history && history.scrollHeight - history.clientHeight - history.scrollTop < 36;
+    observer.disconnect();
+    if (parent) {
+      // A rebuilt transcript may include a stale copy of the injected element.
+      const copy = parent.querySelector(':scope > #go-live-steps[data-go-ui]');
+      if (copy && copy !== box) copy.remove();
+      const before = anchor ? anchor.nextSibling : history ? null : composer;
+      if (before !== box && (box.parentElement !== parent || box.nextSibling !== before)) parent.insertBefore(box, before);
+    } else {
+      box.remove();
+    }
+    // Observe just the container and its ancestry once mounted, never the streaming reply text.
+    if (history) {
+      for (let node = history; node; node = node.parentElement) observer.observe(node, { childList: true });
+    } else {
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+    }
+    livePlan.history = history;
+    livePlan.composer = composer;
+    return follow;
+  }
+
+  function renderLivePlan() {
     const plan = ideModeState.activePlan;
-    const steps = Array.isArray(plan?.steps) ? plan.steps.filter(s => s && s.step) : [];
-    const revKey = plan ? `${plan.revision || ''}:${steps.length}:${steps.map(s => s.status).join(',')}` : '';
-    if (!steps.length || (ideModeState.planDismissedRev && ideModeState.planDismissedRev === revKey)) {
-      if (box) box.hidden = true;
+    if (!plan) {
+      if (!livePlan) return;
+      livePlan.observer.disconnect();
+      livePlan.box.remove();
+      livePlan = null;
+      scheduleLayout();
       return;
     }
-    if (!box) {
-      box = el('div', 'go-live-steps');
-      box.id = STEPS_BAR_ID;
-      box.dataset.goUi = '';
-      const bar = el('div', 'go-live-steps-bar');
-      const left = el('div', 'go-live-steps-left');
-      left.append(el('span', 'go-live-steps-count'), el('span', 'go-live-steps-focus'));
-      const right = el('div', 'go-live-steps-right');
-      const dismissBtn = taskButton('×', e => {
-        e.stopPropagation();
-        ideModeState.planDismissedRev = box.dataset.revision;
-        box.hidden = true;
-      }, 'go-ide-icon-btn');
-      dismissBtn.title = '隐藏步骤栏';
-      right.append(el('span'), dismissBtn);
-      bar.append(left, right);
-      bar.addEventListener('click', () => {
-        ideModeState.planExpanded = !ideModeState.planExpanded;
-        renderLiveStepsBar();
-      });
-      box.append(bar, el('ul', 'go-live-steps-list'));
-      document.documentElement.append(box);
+    livePlan ||= createLivePlan();
+    const view = livePlan;
+    const { box, list, count } = view;
+    const follow = mountLivePlan();
+    const history = view.history;
+    if (view.plan !== plan) {
+      view.plan = plan;
+      setText(count, plan.count);
+      syncTaskRows(view, plan.rows, planRow);
     }
-    if (box.hidden || !box.dataset.revision) scheduleLayout();
-    box.hidden = false;
-    if (box.dataset.revision !== revKey) box.dataset.revision = revKey;
-    const done = steps.filter(s => ['completed', 'skipped'].includes(normalizeStepStatus(s.status))).length;
-    const active = steps.find(s => normalizeStepStatus(s.status) === 'in_progress')
-      || steps.find(s => normalizeStepStatus(s.status) === 'pending') || steps.at(-1);
-    setText(box.querySelector('.go-live-steps-count'), done + '/' + steps.length);
-    setText(box.querySelector('.go-live-steps-focus'), done === steps.length ? '已完成全部 ' + done + ' 个步骤' : active.step);
-    setText(box.querySelector('.go-live-steps-right span'), ideModeState.planExpanded ? '收起' : '步骤详情');
-    const list = box.lastChild;
-    list.hidden = !ideModeState.planExpanded;
-    if (ideModeState.planExpanded) {
-      for (const [index, step] of steps.entries()) {
-        const row = list.children[index] || el('li', 'go-live-step-item');
-        if (!row.parentNode) {
-          row.append(el('span', 'go-live-step-dot'), el('span', 'go-live-step-text'));
-          list.append(row);
-        }
-        const status = normalizeStepStatus(step.status);
-        if (row.dataset.status !== status) row.dataset.status = status;
-        setText(row.lastChild, step.step);
-      }
-      while (list.children.length > steps.length) list.lastChild.remove();
+    if (!box.isConnected) return;
+    // Reserve room for an open question without turning the checklist into a composer overlay.
+    const top = document.querySelector('.go-ide-card-wrap')?.getBoundingClientRect().top ?? view.composer?.getBoundingClientRect().top;
+    // A content-sized transcript can extend past the viewport. Its own margin must not grow the inset.
+    const bottom = history ? Math.min(innerHeight, history.getBoundingClientRect().bottom) : 0;
+    const inset = top > 0 ? Math.max(0, Math.ceil(bottom - top)) : 0;
+    if (view.inset !== inset) {
+      view.inset = inset;
+      box.style.setProperty('--go-plan-inset', inset + 'px');
     }
+    if (follow) history.scrollTop = history.scrollHeight;
+    const current = list.querySelector('[data-status="in_progress"]');
+    if (view.current !== current && current) {
+      const item = current.getBoundingClientRect();
+      const area = list.getBoundingClientRect();
+      if (item.top < area.top || item.bottom > area.bottom) list.scrollTop += item.top - area.top - area.height / 3;
+    }
+    view.current = current;
   }
 
   function updatePlan(planObj) {
-    ideModeState.activePlan = (planObj && Array.isArray(planObj.steps) && planObj.steps.length) ? planObj : null;
-    if (!ideModeState.activePlan) ideModeState.planDismissedRev = null;
-    renderLiveStepsBar();
+    ideModeState.activePlan = planView(planObj);
+    renderLivePlan();
+    scheduleLayout();
     queueTaskPaint();
   }
 
@@ -3563,10 +3689,14 @@
     layoutFrame = requestAnimationFrame(() => {
       layoutFrame = 0;
       const targets = new Set(document.querySelectorAll('bard-sidenav, #gemini-office-mode-dock, input-area-v2, rich-textarea'));
+      if (livePlan) {
+        renderLivePlan();
+        if (livePlan.history) targets.add(livePlan.history);
+        if (livePlan.composer) targets.add(livePlan.composer);
+        for (const card of document.querySelectorAll('.go-ide-card-wrap')) targets.add(card);
+      }
       if (openDrawers.size) {
         if (workspaceToolbar) targets.add(workspaceToolbar);
-        const steps = document.getElementById(STEPS_BAR_ID);
-        if (steps) targets.add(steps);
         for (const { drawer } of openDrawers) targets.add(drawer);
       }
       for (const node of layoutTargets) {
@@ -3592,10 +3722,12 @@
     const root = getActiveProjectRoot();
     const previous = editDockState.lastRoute;
     const routeChanged = location.pathname !== previous;
-    const projectChanged = root !== editDockState.projectRoot;
+    const ws = globalThis.GeminiOfficeWorkspace;
+    const projectId = ws?.loaded ? ws.projectId() : editDockState.projectId;
+    const projectChanged = root !== editDockState.projectRoot || projectId !== editDockState.projectId;
     scheduleLayout();
     if (initialHydrated && !routeChanged && !projectChanged) return;
-    const promoted = routeChanged && isDraftChatRoute(previous) && !isDraftChatRoute(location.pathname) &&
+    const promoted = routeChanged && !projectChanged && isDraftChatRoute(previous) && !isDraftChatRoute(location.pathname) &&
       taskState.runId && globalThis.GeminiOfficeNative?.currentRouteRunId === taskState.runId;
     if (promoted) migrateTimelineRoute(previous, location.pathname);
     if (initialHydrated && !promoted) {
@@ -3614,6 +3746,7 @@
     if (!taskState.runId) taskState.runId = editDockState.timeline.find(row => row.fromChat && row.runId)?.runId || '';
     initialHydrated = true;
     editDockState.lastRoute = location.pathname;
+    editDockState.projectId = projectId;
     editDockState.projectRoot = root;
     editDockState.refreshSeq++;
     editDockState.previewSeq++;

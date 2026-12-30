@@ -1,4 +1,4 @@
-# Gemini 本地办公 1.0.0 — 增强改造版（GeminiOffice-Mod）
+# Gemini 本地办公 1.1.0 — 增强改造版（GeminiOffice-Mod）
 
 > 快速导航：返回仓库首页文档 [README.md](./README.md) ｜ 开源协议：`MIT License`（见 [LICENSE](./LICENSE)） ｜ [LINUX DO 社区](https://linux.do/)
 

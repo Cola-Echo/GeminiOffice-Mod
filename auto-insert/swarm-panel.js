@@ -64,8 +64,8 @@
     '.go-swarm-btn{appearance:none;border:1px solid var(--go-edge,#dde3ea);border-radius:8px;background:var(--go-surface,#f0f4f9);color:var(--go-ink,#1f1f1f);padding:3px 8px;font:500 11px/1.3 var(--go-font,system-ui,sans-serif);cursor:pointer;white-space:nowrap;}',
     '.go-swarm-btn:hover:not(:disabled){background:var(--go-surface-high,#e3e8ef);}',
     '.go-swarm-btn:disabled{opacity:.48;cursor:default;}',
-    '.go-swarm-btn-primary{background:var(--go-accent,#4285f4);border-color:transparent;color:#ffffff;}',
-    '.go-swarm-btn-primary:hover:not(:disabled){filter:brightness(1.06);}',
+    '.go-swarm-btn-primary{background:light-dark(#1a5fcb,#a8c7fa);border-color:transparent;color:light-dark(#fff,#062e6f);}',
+    '.go-swarm-btn-primary:hover:not(:disabled){background:light-dark(#185abc,#c3d8ff);}',
     '.go-swarm-btn-danger{background:var(--go-danger-soft,#fce8e6);border-color:rgba(217,48,37,.3);color:var(--go-danger,#b3261e);}',
     '.go-swarm-btn-danger:hover:not(:disabled){background:var(--go-danger-soft-hover,#f9d5d1);}',
     '.go-swarm-stats-row,.go-swarm-gov-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;}',
@@ -105,6 +105,10 @@
     '.go-swarm-compose{display:flex;gap:5px;align-items:center;padding-top:6px;border-top:1px solid var(--go-line,#e8ecf1);}',
     '.go-swarm-select{box-sizing:border-box;border:1px solid var(--go-edge,#dde3ea);border-radius:8px;background:var(--go-surface,#f0f4f9);color:var(--go-ink,#1f1f1f);padding:4px 6px;font:11.5px/1.3 var(--go-font,system-ui,sans-serif);max-width:118px;}',
     '.go-swarm-input{box-sizing:border-box;flex:1;min-width:0;border:1px solid var(--go-edge,#dde3ea);border-radius:8px;background:var(--go-bg,#ffffff);color:var(--go-ink,#1f1f1f);padding:4px 8px;font:12px/1.35 var(--go-font,system-ui,sans-serif);}',
+    '.go-swarm-compose>*{min-height:32px;font-size:12px;}',
+    '.go-swarm-compose>:focus-visible{outline:2px solid light-dark(#1a5fcb,#a8c7fa);outline-offset:1px;}',
+    '@media(max-width:420px){.go-swarm-compose{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;}.go-swarm-compose .go-swarm-input{width:100%;}.go-swarm-compose .go-swarm-select{grid-column:1/-1;max-width:100%;min-width:0;}}',
+    '@media(pointer:coarse){.go-swarm-compose>*{min-height:44px;}}',
     '.go-swarm-feedback{margin:0;font-size:11px;color:var(--go-muted,#444746);min-height:15px;}',
     '.go-swarm-empty{margin:4px 0;font-size:11.5px;color:var(--go-muted,#5f6368);}'
   ].join('\n');
@@ -394,6 +398,9 @@
     let expanded = false;
     let selectedSwarmId = '';
     let inFlightRefresh = null;
+    let overviewVerified = false;
+    let composeSwarmId = '';
+    let sending = false;
     let pollTimer = null;
     let backoffTickTimer = null;
     let debounceRefreshTimer = null;
@@ -927,29 +934,46 @@
       }
     }
 
+    function composeTargets() {
+      const names = new Set(['all']);
+      for (const m of state.members) {
+        if (!['killed', 'stopped', 'spawning'].includes(m.state)) names.add(m.name.toLowerCase());
+      }
+      return names;
+    }
+
+    function syncComposeControls() {
+      const inactive = !state.swarmId || state.status !== 'active' || selectedSwarmId !== state.swarmId;
+      composeInput.disabled = inactive;
+      targetSelect.disabled = inactive || sending;
+      composeSendBtn.disabled = inactive || sending || !targetSelect.value;
+      composeSendBtn.textContent = sending ? '发送中…' : targetSelect.value === 'all' ? '发送给全体' : '发送';
+    }
+
     function renderComposeTargets() {
       if (!targetSelect) return;
-      const prev = targetSelect.value || 'all';
-      const options = [
-        { value: 'all', label: '@all (全体)' },
-        { value: 'coordinator', label: '@coordinator' }
-      ];
-      const seen = new Set(['all', 'coordinator']);
-      for (const m of state.members) {
-        if (!m || m.state === 'killed' || seen.has(m.name)) continue;
-        seen.add(m.name);
-        options.push({ value: m.name, label: '@' + m.name });
+      // An empty value after a roster change is deliberate. Never reset it to broadcast on a later poll.
+      const prev = targetSelect.options.length ? targetSelect.value : 'all';
+      const changed = composeSwarmId && composeSwarmId !== state.swarmId;
+      composeSwarmId = state.swarmId;
+      const names = composeTargets();
+      const next = !changed && names.has(prev) ? prev : '';
+      if (prev && !next) {
+        const reason = changed ? '蜂群已切换' : '@' + prev + ' 已退出或暂不可接收';
+        setFeedback(reason + (composeInput.value ? '，草稿已保留。' : '。') + '请重新选择接收人。', 0);
       }
-      targetSelect.replaceChildren();
-      for (const optDef of options) {
-        const opt = el(doc, 'option', optDef.label);
-        opt.value = optDef.value;
-        targetSelect.append(opt);
+      const values = [...names];
+      if (!next) values.unshift('');
+      if (values.length !== targetSelect.options.length || values.some((v, i) => targetSelect.options[i].value !== v)) {
+        targetSelect.replaceChildren(...values.map(value => {
+          const opt = el(doc, 'option', !value ? '请重新选择' : value === 'all' ? '@all (全体)' : '@' + value);
+          opt.value = value;
+          opt.disabled = !value;
+          return opt;
+        }));
       }
-      targetSelect.value = seen.has(prev) ? prev : 'all';
-      const disabled = !state.swarmId || state.status === 'killed';
-      if (composeInput) composeInput.disabled = disabled;
-      if (composeSendBtn) composeSendBtn.disabled = disabled;
+      targetSelect.value = next;
+      syncComposeControls();
     }
 
     function render() {
@@ -967,26 +991,51 @@
 
     async function handleSendUserPost() {
       if (!composeInput || !targetSelect || !state.swarmId) return;
-      const raw = String(composeInput.value || '').trim();
+      const draft = composeInput.value;
+      const raw = draft.trim();
       if (!raw) {
         setFeedback('请输入要发送的指令内容', 2500);
         return;
       }
-      const target = String(targetSelect.value || 'all').trim().toLowerCase() || 'all';
+      const target = targetSelect.value;
+      const swarmId = state.swarmId;
+      if (!target || swarmId !== selectedSwarmId) return;
+      // Recheck the roster after submit, including when a previous poll was already in flight.
+      if (inFlightRefresh) await inFlightRefresh;
+      await refresh({ silent: true });
+      if (destroyed || !expanded || swarmId !== state.swarmId || swarmId !== selectedSwarmId ||
+          targetSelect.value !== target || !composeTargets().has(target)) return;
+      if (!overviewVerified || state.status !== 'active') {
+        setFeedback('无法核实接收人，指令未发送。请刷新后重试。');
+        return;
+      }
+      if (composeInput.value !== draft) {
+        setFeedback('草稿已修改，请确认内容后再发送。');
+        return;
+      }
+      // The board combines explicit recipients with @mentions parsed from the message body.
+      const mentions = [...raw.matchAll(/(?:^|[^a-zA-Z0-9_.-])@([a-z0-9][a-z0-9_-]{0,23})\b/gi)].map(m => m[1].toLowerCase());
+      const targets = composeTargets();
+      const extra = mentions.find(name => name !== target && targets.has(name));
+      if (target !== 'all' && extra) {
+        setFeedback('正文中的 @' + extra + ' 会增加接收人，请移除后再发送。');
+        return;
+      }
       const mentionToken = '@' + target;
-      const hasMention = new RegExp('(?:^|\\s)@' + target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i').test(raw);
+      const hasMention = mentions.includes(target);
       const finalText = hasMention ? raw : (mentionToken + ' ' + raw);
       const res = await bridge.userPost({
-        swarm_id: state.swarmId,
+        swarm_id: swarmId,
         text: finalText,
         mentions: [target],
         kind: 'directive'
       });
-      if (res?.ok === false) {
-        setFeedback(res.error || '发送 @user 指令失败');
+      if (destroyed || swarmId !== state.swarmId) return;
+      if (!res?.ok) {
+        setFeedback(res?.error || '未收到发送确认，请先核对消息记录。');
         return;
       }
-      composeInput.value = '';
+      if (composeInput.value === draft) composeInput.value = '';
       setFeedback('已向 ' + mentionToken + ' 发送 @user 指令');
       if (res?.post) {
         mergePost(res.post);
@@ -1019,6 +1068,7 @@
           });
           if (destroyed) return state;
           const next = normalizeOverview(res, requestedId);
+          overviewVerified = next.ok && Boolean(next.swarmId);
           // Preserve previously seen swarm_id if host temporarily errored while offline
           if (!next.ok && !next.swarmId && state.swarmId) {
             state.governor = next.governor;
@@ -1031,6 +1081,7 @@
           render();
           return state;
         } catch (err) {
+          overviewVerified = false;
           if (!opts.silent) setFeedback(String(err?.message || err || '刷新蜂群状态失败'));
           return state;
         }
@@ -1061,7 +1112,8 @@
         state.title = ev.title.trim();
       }
 
-      const isWholeSwarmKill = (kind === 'kill' || ev.status === 'killed') && !ev.member && !ev.worker_name;
+      const targetMemberName = String(ev.member || ev.worker_name || '').trim().toLowerCase();
+      const isWholeSwarmKill = (kind === 'kill' || ev.status === 'killed') && (!targetMemberName || targetMemberName === 'all');
       if (isWholeSwarmKill) {
         state.status = 'killed';
         state.hasActiveSwarm = false;
@@ -1087,12 +1139,11 @@
         mergePost(ev.post);
       }
 
-      const targetMemberName = String(ev.member || ev.worker_name || '').trim().toLowerCase();
-      const memberState=ev.member_state||ev.state||(kind==='member_stopped'?'stopped':
+      const memberState=ev.member_state||ev.state||(kind==='kill'?'killed':kind==='member_stopped'?'stopped':
         ev.post?.kind==='done'?'done':ev.post?.kind==='blocker'?'blocked':'');
-      if (targetMemberName && memberState) {
+      if (!isWholeSwarmKill && targetMemberName && memberState) {
         const nextSt = normalizeState(memberState);
-        const existing = state.members.find(m => m.name === targetMemberName);
+        const existing = state.members.find(m => m.name.toLowerCase() === targetMemberName);
         if (existing) {
           existing.state = nextSt;
           existing.done = nextSt==='done';
@@ -1234,6 +1285,7 @@
       swarmSelect.hidden = true;
       swarmSelect.onchange = () => {
         selectedSwarmId = swarmSelect.value || '';
+        syncComposeControls();
         void refresh({ swarm_id: selectedSwarmId }).catch(() => {});
       };
       titleGroup.append(titleEl, idEl, statusBadge, swarmSelect);
@@ -1321,6 +1373,10 @@
       targetSelect = el(doc, 'select', '', 'go-swarm-select');
       targetSelect.dataset.goSwarmTarget = '1';
       targetSelect.setAttribute('aria-label', '选择 @user 插话目标');
+      targetSelect.onchange = () => {
+        setFeedback('');
+        syncComposeControls();
+      };
       composeInput = el(doc, 'input', '', 'go-swarm-input');
       composeInput.type = 'text';
       composeInput.dataset.goSwarmInput = '1';
@@ -1332,14 +1388,16 @@
       composeSendBtn.dataset.goSwarmSend = '1';
       composeRow.onsubmit = async e => {
         e.preventDefault();
-        if (composeSendBtn.disabled) return;
-        composeSendBtn.disabled = true;
+        if (composeSendBtn.disabled || sending) return;
+        sending = true;
+        syncComposeControls();
         try {
           await handleSendUserPost();
         } catch (err) {
           setFeedback(String(err?.message || err || '发送失败'));
         } finally {
-          if (composeSendBtn.isConnected) composeSendBtn.disabled = !state.swarmId || state.status === 'killed';
+          sending = false;
+          if (composeSendBtn.isConnected) syncComposeControls();
         }
       };
       composeRow.append(targetSelect, composeInput, composeSendBtn);

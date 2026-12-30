@@ -200,7 +200,8 @@
     let cfg = null;
     let customAgents = [];
     let loadErr = '';
-    let formOpen = false;
+    // Keep the live inputs only for this edit session, never in saved settings.
+    let profileForm = null;
     let editingProfile = null; // null = creating new, object = editing existing profile
     let showCustomEndpoint = false;
     let activePresetId = 'deepseek';
@@ -213,8 +214,8 @@
       editingProfile = null;
       activePresetId = 'deepseek';
       showCustomEndpoint = false;
-      formOpen = true;
-      addToggleBtn.textContent = '收起表单';
+      profileForm = renderProfileForm();
+      addToggleBtn.textContent = '取消新增';
       renderBody();
     }
 
@@ -223,21 +224,21 @@
       const hitPreset = (cfg?.presets || []).find(ps => ps.preset_id !== 'custom' && ps.base_url === profile.base_url);
       activePresetId = hitPreset ? hitPreset.preset_id : 'custom';
       showCustomEndpoint = !hitPreset;
-      formOpen = true;
-      addToggleBtn.textContent = '收起表单';
+      profileForm = renderProfileForm();
+      addToggleBtn.textContent = '取消编辑';
       renderBody();
     }
 
-    addToggleBtn.onclick = () => {
-      if (formOpen) {
-        formOpen = false;
+    addToggleBtn.onclick = async () => {
+      if (profileForm) {
+        profileForm = null;
         editingProfile = null;
         addToggleBtn.textContent = '+ 新增模型';
         renderBody();
         return;
       }
-      if (!cfg) { void load().then(openCreateForm); return; }
-      openCreateForm();
+      if (!cfg) await load();
+      if (cfg && !profileForm) openCreateForm();
     };
 
     async function load(manual = false) {
@@ -327,6 +328,7 @@
         const forceVisible = activePresetId === 'custom' || showCustomEndpoint;
         endpointFold.hidden = !forceVisible;
         toggleEndpointBtn.hidden = activePresetId === 'custom';
+        toggleEndpointBtn.setAttribute('aria-expanded', String(forceVisible));
         toggleEndpointBtn.textContent = forceVisible
           ? '隐藏接口地址与名称'
           : `接口：${shortHost(urlIn.value) || '默认官方地址'}（点击修改地址或名称）`;
@@ -340,6 +342,7 @@
         activePresetId = presetId;
         for (const b of vendorBar.querySelectorAll('button')) {
           b.classList.toggle('is-active', b.dataset.vendor === presetId);
+          b.setAttribute('aria-pressed', String(b.dataset.vendor === presetId));
         }
         const hit = presets.find(x => x.preset_id === presetId);
         if (hit && !isEditing) {
@@ -357,6 +360,7 @@
         const btn = el('button', vp.label, 'go-seg-btn' + (vp.id === activePresetId ? ' is-active' : ''));
         btn.type = 'button';
         btn.dataset.vendor = vp.id;
+        btn.setAttribute('aria-pressed', String(vp.id === activePresetId));
         btn.onclick = () => applyPreset(vp.id);
         vendorBar.append(btn);
       }
@@ -453,9 +457,11 @@
             return;
           }
           cfg = r.config;
-          formOpen = false;
-          editingProfile = null;
-          addToggleBtn.textContent = '+ 新增模型';
+          if (profileForm === form) {
+            profileForm = null;
+            editingProfile = null;
+            addToggleBtn.textContent = '+ 新增模型';
+          }
           renderBody();
           const ping = await sendSubagent('subagent_test_profile', { id: r.profile.id });
           notify(ping?.ok
@@ -473,7 +479,7 @@
           notify(t?.ok ? `连通正常 (${t.elapsed_ms}ms)` : `连接失败：${t?.error || ''}`);
         }),
         makeBtn('取消', async () => {
-          formOpen = false;
+          profileForm = null;
           editingProfile = null;
           addToggleBtn.textContent = '+ 新增模型';
           renderBody();
@@ -666,6 +672,7 @@
     }
 
     function renderBody() {
+      addToggleBtn.setAttribute('aria-expanded', String(Boolean(profileForm)));
       body.replaceChildren();
       if (!cfg) {
         const errRow = el('div', '', 'go-actions');
@@ -795,12 +802,10 @@
       body.append(engineRow);
 
       // 2. Add/Edit Form (when open)
-      if (formOpen) {
-        body.append(renderProfileForm());
-      }
+      if (profileForm) body.append(profileForm);
 
       // 3. Multi-Engine Active Pool List (simultaneous enable, pause/resume, set default, set tool model, failover)
-      if (profiles.length && !formOpen) {
+      if (profiles.length && !profileForm) {
         const poolHeader = el('div', '', 'go-mod-muted');
         poolHeader.textContent = enabledProfiles.length > 1
           ? `多模型并发池（已同时启用 ${enabledProfiles.length}/${profiles.length} · 支持按任务并发与故障自动顺延切换）`
@@ -921,27 +926,37 @@
       if (checksRow.childElementCount) footBar.append(checksRow);
 
       const advLinks = el('div', '', 'go-mod-adv-links');
-      const configuredRolesCount = Object.keys(cfg.role_profiles || {}).filter(k => cfg.role_profiles[k]).length;
-      if (profiles.length > 0) {
-        const roleBtn = el('button', configuredRolesCount ? `按角色分派模型 (${configuredRolesCount})` : '按角色分派模型', 'go-mod-text-btn' + (rolePanelOpen ? ' is-accent' : ''));
-        roleBtn.type = 'button';
-        roleBtn.onclick = () => { rolePanelOpen = !rolePanelOpen; renderBody(); };
-        advLinks.append(roleBtn);
-      }
-      const agLabel = customAgents.length ? `专属子代理角色 (${customAgents.length})` : '专属子代理角色';
-      const agBtn = el('button', agLabel, 'go-mod-text-btn' + (agentPanelOpen ? ' is-accent' : ''));
-      agBtn.type = 'button';
-      agBtn.onclick = () => { agentPanelOpen = !agentPanelOpen; renderBody(); };
-      advLinks.append(agBtn);
       footBar.append(advLinks);
       body.append(footBar);
 
-      if (rolePanelOpen && profiles.length > 0) {
-        body.append(renderRoleRoutingPanel(profiles));
+      // A disclosure only changes its own panel. Keep focus and sibling drafts intact.
+      function addDisclosure(label, open, render, remember) {
+        const button = el('button', label, 'go-mod-text-btn');
+        button.type = 'button';
+        const slot = el('div');
+        const sync = () => {
+          button.setAttribute('aria-expanded', String(open));
+          button.classList.toggle('is-accent', open);
+          slot.hidden = !open;
+          if (open && !slot.firstChild) slot.append(render(profiles));
+        };
+        button.onclick = () => {
+          open = !open;
+          remember(open);
+          sync();
+        };
+        sync();
+        advLinks.append(button);
+        body.append(slot);
       }
-      if (agentPanelOpen) {
-        body.append(renderCustomAgentsPanel(profiles));
+
+      const configuredRolesCount = Object.keys(cfg.role_profiles || {}).filter(k => cfg.role_profiles[k]).length;
+      if (profiles.length > 0) {
+        const label = configuredRolesCount ? `按角色分派模型 (${configuredRolesCount})` : '按角色分派模型';
+        addDisclosure(label, rolePanelOpen, renderRoleRoutingPanel, open => { rolePanelOpen = open; });
       }
+      const agLabel = customAgents.length ? `专属子代理角色 (${customAgents.length})` : '专属子代理角色';
+      addDisclosure(agLabel, agentPanelOpen, renderCustomAgentsPanel, open => { agentPanelOpen = open; });
     }
 
     void load();

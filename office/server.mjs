@@ -2983,7 +2983,7 @@ async function startOfficeServer() {
     import('@modelcontextprotocol/sdk/types.js')
   ]);
   warmOfficePools();
-  const server = new Server({name:'Gemini Local Office',version:'1.0.0'},{capabilities:{tools:{}}});
+  const server = new Server({name:'Gemini Local Office',version:'1.1.0'},{capabilities:{tools:{}}});
   server.setRequestHandler(ListToolsRequestSchema,async()=>({tools:definitions}));
   server.setRequestHandler(CallToolRequestSchema,async({params},extra)=>{
     const args=params.arguments || {};

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "Gemini 本地办公 1.0.0",
-  "version": "1.0.0",
+  "name": "Gemini 本地办公 1.1.0",
+  "version": "1.1.0",
   "permissions": ["storage", "nativeMessaging", "activeTab", "scripting", "alarms", "downloads"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "action": {"default_title":"启用或停用本站办公联动","default_popup":"business-site.html"},
